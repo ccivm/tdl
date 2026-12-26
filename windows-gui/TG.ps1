@@ -1,0 +1,683 @@
+﻿# Windows PowerShell 5.1 desktop entry point
+$ErrorActionPreference='Stop'
+Add-Type -AssemblyName PresentationFramework,PresentationCore,WindowsBase
+. (Join-Path $PSScriptRoot 'TG.Core.ps1')
+$markup=[IO.File]::ReadAllText((Join-Path $PSScriptRoot 'TG.Window.xaml'))
+$form=[Windows.Markup.XamlReader]::Parse($markup)
+# Keep the action bar reachable on compact or high-DPI screens.
+$area=[Windows.SystemParameters]::WorkArea
+$scale=[math]::Min(1.0,[math]::Min(($area.Width-20)/$form.MinWidth,($area.Height-20)/$form.MinHeight))
+if ($scale -lt 1 -and $scale -gt 0) {
+    $form.MinWidth*=$scale
+    $form.MinHeight*=$scale
+    $form.Content.LayoutTransform=[Windows.Media.ScaleTransform]::new($scale,$scale)
+}
+$form.Width=[math]::Min($area.Width-10,$form.Width)
+$form.Height=[math]::Min($area.Height-10,$form.Height)
+$ui=@{}
+foreach ($match in [regex]::Matches($markup,'\bName="(\w+)"')) {
+    $id=$match.Groups[1].Value
+    $item=$form.FindName($id)
+    if ($item) { $ui[$id]=$item }
+}
+$folderConfig=Join-Path $PSScriptRoot 'TG.folder-names.json'
+$settingsPath=Join-Path $PSScriptRoot 'TG.settings.json'
+$ui.Root.Text=[IO.Path]::Combine($PSScriptRoot,'downloads')
+$ui.Root.ToolTip=$ui.Root.Text
+$timer=[Windows.Threading.DispatcherTimer]::new()
+$timer.Interval=[TimeSpan]::FromMilliseconds(140)
+$state=@{
+    Page=''; Source=''; Drafts=@{}; LinkChoices=@{}; Busy=$false; Preview=$null; Current=$null; Temp=$null
+    Queue=[Collections.Queue]::new(); History=[Collections.ArrayList]::new()
+    Rows=@(); Editing=$false; Names=@{}; Total=0; Done=0; Failed=0; Timer=$null
+    Options=@{Proxy='http://127.0.0.1:7890';Threads=16;Limit=4;Count=30}
+}
+$pages=@{
+    Links=@('消息链接','支持公开和私有消息，粘贴后在本地识别来源与保存目录。')
+    Peer=@('机器人与私聊','没有消息链接时，通过聊天用户名、数字 ID 或收藏夹查找附件。')
+    Thread=@('评论与话题','从一条帖子或话题链接中选择需要的回复附件。')
+    Queue=@('传输任务','仅显示本次窗口内的任务。重试需要手动点击，不会再次查询聊天。')
+    Settings=@('偏好设置','保存后用于接下来的任务。已下载的文件不受影响。')
+}
+function Set-Visible($Control,[bool]$Visible) {
+    $Control.Visibility=if ($Visible) { 'Visible' } else { 'Collapsed' }
+}
+function Set-Notice([string]$Title,[string]$Detail='',[string]$Color='#1D3656') {
+    $ui.Status.Text=$ui.Status.ToolTip=$Title
+    $ui.Info.Text=$ui.Info.ToolTip=$Detail
+    $ui.Status.Foreground=$Color
+}
+function Add-LogLine([string]$Line) {
+    $line=($Line -replace '\x1b\[[0-9;?]*[ -/]*[@-~]','' -replace '[\x00-\x08\x0B-\x1F]','').Trim()
+    if (!$line) { return }
+    if ($state.Options.Proxy) { $line=$line.Replace($state.Options.Proxy,'[代理]') }
+    $line=$line -replace '(\w+://)[^/\s]+@','$1***@'
+    if ($line.Length -gt 540) { $line=$line.Substring(0,540) }
+    if ($ui.Log.Text.Length -gt 18000) { $ui.Log.Text=$ui.Log.Text.Substring(9000) }
+    $ui.Log.AppendText((Get-Date -Format 'HH:mm:ss')+'  '+$line+[Environment]::NewLine)
+    $ui.Log.ScrollToEnd()
+}
+function Show-Failure([string]$Message) {
+    Set-Notice $Message '可在「传输任务」查看日志。' '#B33B36'
+    Add-LogLine $Message
+}
+function Set-Badge($Row,[string]$Value) {
+    $Row.Badge.Text=$Value
+    $colors=switch ($Value) {
+        '已处理' { '#E1F6F0'; '#08785D' }
+        '失败' { '#FDEAE8'; '#B5312D' }
+        '传输中' { '#DDEBFF'; '#1857C6' }
+        '已选择' { '#EAF2FF'; '#265FBF' }
+        '已停止' { '#FFF3DB'; '#985903' }
+        default { '#EFF3F9'; '#526983' }
+    }
+    $Row.Pill.Background=$colors[0]
+    $Row.Badge.Foreground=$colors[1]
+}
+function New-DisplayRow($Record,[string]$Name,[string]$Note,[string]$Key,[bool]$Checked=$false,[switch]$Job) {
+    $root=$form.Resources['Row'].LoadContent()
+    $r=@{Root=$root;Data=$Record;Key=$Key}
+    foreach ($n in 'Main','Detail','Tick','Badge','Pill','Folder') { $r[$n]=$root.FindName($n) }
+    $r.Main.Text=$Name
+    $r.Detail.Text=$Note
+    $r.Folder.Text=Get-TgFolderName $Key $state.Names
+    $root.ToolTip=$Name+[Environment]::NewLine+$Note+[Environment]::NewLine+'downloads\'+$r.Folder.Text
+    if ($Job) {
+        $r.Tick.Visibility='Collapsed'
+        $root.Child.ColumnDefinitions[0].Width='1'
+        Set-Badge $r '排队中'
+        [void]$ui.Jobs.Children.Add($root)
+    } else {
+        $r.Tick.IsChecked=$Checked
+        $r.Tick.Add_Click({ $state.Outcome=$false; Update-Actions })
+        $root.Tag=$r.Tick
+        $root.Cursor='Hand'
+        $root.Add_MouseLeftButtonUp({
+            param($sender,$e)
+            if (!$state.Busy -and !$e.Handled) { $sender.Tag.IsChecked=!$sender.Tag.IsChecked; $state.Outcome=$false; Update-Actions }
+        })
+        $root.Add_MouseEnter({param($sender,$e) $sender.Background='#F5F9FF'})
+        $root.Add_MouseLeave({param($sender,$e) $sender.Background='White'})
+        Set-Badge $r '待选择'
+        [void]$ui.Rows.Children.Add($root)
+    }
+    return $r
+}
+function Get-VisibleRows {
+    foreach ($r in $state.Rows) { if ($r.Root.Visibility -eq 'Visible') { $r } }
+}
+function Get-CheckedRows {
+    foreach ($r in $state.Rows) { if ($r.Root.Visibility -eq 'Visible' -and $r.Tick.IsChecked) { $r } }
+}
+function Update-Actions {
+    $idle=!$state.Busy
+    $work=$state.Page -in 'Links','Peer','Thread'
+    $visible=0; $selected=0; $hidden=0
+    foreach ($r in $state.Rows) {
+        if ($r.Root.Visibility -eq 'Visible') {
+            $visible++
+            if ($r.Tick.IsChecked) { $selected++ }
+        } elseif ($r.Tick.IsChecked) { $hidden++ }
+        if ($r.Badge.Text -in '待选择','已选择') {
+            if ($r.Tick.IsChecked -and $r.Badge.Text -ne '已选择') { Set-Badge $r '已选择' }
+            if (!$r.Tick.IsChecked -and $r.Badge.Text -ne '待选择') { Set-Badge $r '待选择' }
+        }
+    }
+    $ui.RowCount.Text=if ($visible -eq $state.Rows.Count) { "$visible" } else { "$visible / $($state.Rows.Count)" }
+    $ui.GoText.Text=if ($selected) { "下载勾选项  ($selected)" } else { '下载勾选项' }
+    $ui.Go.IsEnabled=$idle -and ($selected -gt 0)
+    $ui.Folders.IsEnabled=$idle -and ($state.Rows.Count -gt 0)
+    $ui.WorkPage.IsEnabled=$ui.SettingsPage.IsEnabled=$idle
+    foreach ($n in 'NavLinks','NavPeer','NavThread','NavSettings') {
+        $ui[$n].IsEnabled=$idle -or ($n -eq ('Nav'+$state.Source))
+    }
+    foreach ($n in 'SelectAll','SelectNone','Invert','Video') { $ui[$n].IsEnabled=$idle -and ($visible -gt 0) }
+    $ui.Filter.IsEnabled=($state.Rows.Count -gt 0)
+    $ui.Retry.IsEnabled=$idle -and (@($state.History | Where-Object { $_.Status -eq '失败' }).Count -gt 0)
+    $ui.ClearJobs.IsEnabled=$idle -and $state.History.Count -gt 0
+    Set-Visible $ui.Folders $work
+    Set-Visible $ui.Stop $state.Busy
+    Set-Visible $ui.Progress $state.Busy
+    Set-Visible $ui.Go ($idle -and $work)
+    Set-Visible $ui.Info $idle
+    Set-Visible $ui.GoBack ($idle -and !$work)
+    Set-Visible $ui.Empty ($visible -eq 0)
+    Set-Visible $ui.Video ($state.Source -ne 'Links')
+    if ($idle -and $work -and $state.Rows.Count -and !$state.Outcome) {
+        $info=if ($hidden) { "已隐藏 $hidden 个勾选项，本次仅下载当前筛选中勾选的项目。" }
+              elseif ($state.Preview) { "保存到 downloads\$(Get-TgFolderName $state.Preview.SourceKey $state.Names)" }
+              else { '按来源归档到 downloads，可在「文件夹命名」设置中文名称。' }
+        Set-Notice "已选择 $selected 项  ·  当前显示 $visible 项" $info
+    }
+}
+function Update-Filter {
+    if ($state.Editing) { return }
+    $state.Outcome=$false
+    $s=$ui.Filter.Text.Trim()
+    foreach ($r in $state.Rows) {
+        $haystack=$r.Main.Text+' '+$r.Detail.Text+' '+$r.Folder.Text
+        Set-Visible $r.Root ($haystack.IndexOf($s,[StringComparison]::OrdinalIgnoreCase) -ge 0)
+    }
+    if ($s) { $ui.EmptyTitle.Text='未找到匹配项'; $ui.EmptyHint.Text='清空筛选条件可查看全部结果' }
+    $ui.Scroll.ScrollToHome()
+    Update-Actions
+}
+function Reset-List {
+    $state.Preview=$null
+    $state.Outcome=$false
+    $state.Rows=@()
+    $ui.Rows.Children.Clear()
+    $ui.Filter.Clear()
+    $ui.Scroll.ScrollToHome()
+}
+function Reset-Lookup {
+    if ($state.Editing -or $state.Source -eq 'Links') { return }
+    Reset-List
+    $one=$state.Source -eq 'Thread' -and $ui.Mode.SelectedIndex -eq 1
+    $saved=$state.Source -eq 'Peer' -and $ui.Mode.SelectedIndex -eq 1
+    $ui.Target.IsEnabled=$ui.Paste.IsEnabled=!$saved
+    $ui['Count'].IsEnabled=$ui.Until.IsEnabled=!$one
+    $ui.EmptyTitle.Text='查询后在这里选择附件'
+    $ui.EmptyHint.Text='仅查询指定的聊天，不会遍历群组或自动刷新'
+    $ui.LookupHint.Text=if ($one) { '按 comment 编号只取指定评论，忽略下方的数量和截止 ID。' }
+        elseif ($saved) { '仅查看你自己的收藏夹，上方聊天输入框不参与查询。' }
+        elseif ($state.Source -eq 'Peer') { '请先在 Telegram 收到视频。启动链接只提取用户名，不会向机器人发送消息。' }
+        else { '带 thread 的链接按话题查找，带 comment 的链接默认按原帖查找回复。' }
+    Set-Notice '等待手动查询' '普通文字也计入消息数量。填写截止 ID 后，仅查连续编号范围。'
+    Update-Actions
+}
+function Save-LinkSelection {
+    if ($state.Source -eq 'Links' -and $state.Rows.Count) {
+        $state.LinkChoices=@{}
+        foreach ($r in $state.Rows) { $state.LinkChoices[$r.Data.Url]=$r.Tick.IsChecked }
+    }
+}
+function Update-Links {
+    if ($state.Editing -or $state.Source -ne 'Links') { return }
+    Save-LinkSelection
+    if (!$ui.Links.Text.Trim()) { $state.LinkChoices=@{} }
+    $before=$state.LinkChoices
+    Reset-List
+    $ui.LinkCount.Text="最多 $TgMaxLinks 条"
+    $ui.EmptyTitle.Text='等待添加消息'
+    $ui.EmptyHint.Text='粘贴链接后，先核对保存位置，再开始下载'
+    Set-Notice '准备就绪' '没有消息链接？从左侧「机器人与私聊」查找附件。'
+    if ($ui.Links.Text.Trim()) {
+        try {
+            $plan=@(Get-TgDirectPlan $ui.Links.Text $ui.Album.IsChecked)
+            $ui.LinkCount.Text="已去重  ·  $($plan.Count) / $TgMaxLinks"
+            foreach ($entry in $plan) {
+                $scope=if ($entry.Album) { '包含同一相册' } else { '仅此消息' }
+                $checked= !$before.ContainsKey($entry.Url) -or $before[$entry.Url]
+                $state.Rows+=New-DisplayRow $entry $entry.Url ($entry.SourceKey+'   ·   '+$scope) $entry.SourceKey $checked
+            }
+        } catch {
+            $ui.EmptyTitle.Text='请检查输入内容'
+            $ui.EmptyHint.Text='每条消息需要独立链接，暂未提交任何下载'
+            Set-Notice $_.Exception.Message '可复制 Telegram 消息链接或切换到其他来源。' '#B33B36'
+        }
+    }
+    Update-Actions
+}
+function Show-Preview($Query) {
+    $p=Read-TgPreview $Query $state.Temp
+    $state.Preview=$p
+    foreach ($m in $p.Media) {
+        $note=(@("ID $($m.Id)",$m.Date,$m.Note) | Where-Object { $_ }) -join '   ·   '
+        $state.Rows+=New-DisplayRow $m $m.Name $note $p.SourceKey
+    }
+    $ui.ListTitle.Text="附件清单"
+    $ui.LookupHint.Text="返回 $($p.Total) 条消息，找到 $($p.Media.Count) 个附件。可按文件名或消息 ID 筛选。"
+    Add-LogLine "$($p.Label) · 返回 $($p.Total) 条消息，$($p.Media.Count) 个附件"
+    if (!$p.Media.Count) {
+        $ui.EmptyTitle.Text='本次范围内没有可识别的附件'
+        $ui.EmptyHint.Text='请检查聊天或消息范围，不会自动向前查询'
+        Set-Notice '没有找到附件' '网页播放器和菜单按钮可能没有实际视频附件。'
+    }
+}
+function Set-Page([string]$Page) {
+    if ($state.Busy -and $Page -notin @($state.Source,'Queue')) { return }
+    $state.Page=$Page
+    $ui.Heading.Text=$pages[$Page][0]; $ui.Subheading.Text=$pages[$Page][1]
+    foreach ($key in $pages.Keys) {
+        $btn=$ui['Nav'+$key]
+        $btn.Background=if ($key -eq $Page) { '#2659AC' } else { 'Transparent' }
+        $btn.Foreground=if ($key -eq $Page) { 'White' } else { '#C0CDE2' }
+    }
+    Set-Visible $ui.WorkPage ($Page -in 'Links','Peer','Thread')
+    Set-Visible $ui.QueuePage ($Page -eq 'Queue')
+    Set-Visible $ui.SettingsPage ($Page -eq 'Settings')
+    if ($Page -in 'Links','Peer','Thread' -and $Page -ne $state.Source) {
+        $state.Editing=$true
+        try {
+            Save-LinkSelection
+            if ($state.Source -in 'Peer','Thread') { $state.Drafts[$state.Source]=@{Text=$ui.Target.Text;Mode=$ui.Mode.SelectedIndex} }
+            $state.Source=$Page
+            Reset-List
+            Set-Visible $ui.LinkForm ($Page -eq 'Links')
+            Set-Visible $ui.LookupForm ($Page -ne 'Links')
+            $ui.ListTitle.Text=if ($Page -eq 'Links') { '下载清单' } else { '附件清单' }
+            $ui.ColTitle.Text=if ($Page -eq 'Links') { '消息 / 范围' } else { '文件名 / 消息信息' }
+            if ($Page -ne 'Links') {
+                $ui.Mode.Items.Clear()
+                $modes=if ($Page -eq 'Peer') { '指定聊天'; '我的收藏夹' } else { '评论或话题内的回复'; '仅链接中的这条评论'; '将链接作为话题入口' }
+                foreach ($label in $modes) { [void]$ui.Mode.Items.Add($label) }
+                $ui.Target.Tag=if ($Page -eq 'Peer') { '@用户名、机器人主页或 tdl 数字 ID' } else { '粘贴帖子、评论或话题链接' }
+                $ui.Target.Text=[string]$state.Drafts[$Page].Text
+                $ui.Mode.SelectedIndex=[int]$state.Drafts[$Page].Mode
+                $ui.WithContent.IsChecked=$false
+                $ui.Until.Clear()
+                $ui['Count'].Text=[string]$state.Options.Count
+            }
+        } finally { $state.Editing=$false }
+        if ($Page -eq 'Links') { Update-Links } else { Reset-Lookup }
+    } elseif (!$state.Busy) {
+        if ($Page -eq 'Settings') {
+            Show-Options $state.Options
+            Set-Notice '偏好保存在本机' '修改后请点击保存设置。'
+        } elseif ($Page -eq 'Queue') {
+            Set-Notice '传输记录仅本次有效' '按 tdl 任务统计，已处理包含跳过的文件，不扫描下载目录。'
+        } elseif (!$state.Rows.Count) {
+            Set-Notice '准备就绪' '查询或下载只在你点击按钮后执行。'
+        } else { $state.Outcome=$false }
+    }
+    Update-Actions
+}
+
+function Show-Options($Options) {
+    foreach ($k in 'Proxy','Threads','Limit') { $ui[$k].Text=[string]$Options[$k] }
+    $ui.DefaultCount.Text=[string]$Options.Count
+}
+function Get-OptionNumber([string]$Text,[int]$Max,[string]$Label) {
+    if ($Text -notmatch '^[1-9][0-9]{0,2}$' -or [int]$Text -gt $Max) { throw "$Label 需要填写 1 至 $Max 的整数。" }
+    return [int]$Text
+}
+function Read-Options($Data) {
+    $address=([string]$Data.Proxy).Trim()
+    if ($address -and ($address -notmatch '^[a-z][a-z0-9+.-]*://[^\s"\\]+$' -or !([uri]$address).Host)) { throw '请填写完整的代理地址，或留空直连。' }
+    return @{
+        Proxy=$address
+        Threads=(Get-OptionNumber $Data.Threads 256 '线程数')
+        Limit=(Get-OptionNumber $Data.Limit 256 '并发数')
+        Count=(Get-OptionNumber $Data.Count $TgMaxCount '默认查询条数')
+    }
+}
+function Save-Options {
+    try {
+        $options=Read-Options @{Proxy=$ui.Proxy.Text;Threads=$ui.Threads.Text;Limit=$ui.Limit.Text;Count=$ui.DefaultCount.Text}
+        $copy=$options.Clone()
+        $privacy=$copy.Proxy -and $copy.Proxy -notmatch '^[a-zA-Z0-9+.-]+://([a-zA-Z0-9._-]+|\[[a-fA-F0-9:]+\])(:[0-9]+)?/?$'
+        if ($privacy) { $copy.Proxy='http://127.0.0.1:7890' }
+        $path=$settingsPath+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+        try {
+            [IO.File]::WriteAllText($path,(ConvertTo-Json -InputObject $copy),[Text.UTF8Encoding]::new($false))
+            if ([IO.File]::Exists($settingsPath)) { [IO.File]::Replace($path,$settingsPath,[NullString]::Value) }
+            else { [IO.File]::Move($path,$settingsPath) }
+        } finally { [IO.File]::Delete($path) }
+        if ($options.Count -ne $state.Options.Count -and $state.Source -ne 'Links') { $ui['Count'].Text=[string]$options.Count }
+        $state.Options=$options
+        if ($privacy) { Set-Notice '传输偏好已保存，当前代理只在本次生效' '下次启动将使用默认代理，不会保存凭据。' }
+        else { Set-Notice '偏好已保存' '下一个任务将使用新设置。' '#08785D' }
+    } catch { Show-Failure $_.Exception.Message }
+}
+function Open-FolderEditor {
+    if ($state.Busy -or !$state.Rows.Count) { return }
+    $ui.Which.Items.Clear()
+    foreach ($key in @($state.Rows | ForEach-Object { $_.Key } | Select-Object -Unique)) { [void]$ui.Which.Items.Add($key) }
+    $ui.Which.SelectedIndex=0
+    $ui.FolderHint.Text='同名来源会合并保存。更名只影响今后的下载，不移动原有文件。'
+    $ui.FolderHint.Foreground='#637389'
+    Set-Visible $ui.NameDialog $true
+    [void]$ui.FolderField.Focus()
+    $ui.FolderField.SelectAll()
+}
+function Save-FolderEditor {
+    try {
+        $key=[string]$ui.Which.SelectedItem
+        $state.Names=Save-TgFolderName $folderConfig $state.Names $key $ui.FolderField.Text
+        foreach ($r in $state.Rows) {
+            $r.Folder.Text=Get-TgFolderName $r.Key $state.Names
+            $r.Root.ToolTip=$r.Main.Text+[Environment]::NewLine+$r.Detail.Text+[Environment]::NewLine+'downloads\'+$r.Folder.Text
+        }
+        Set-Visible $ui.NameDialog $false
+        Update-Filter
+        Set-Notice '归档设置已保存' "$key  →  downloads\$(Get-TgFolderName $key $state.Names)" '#08785D'
+    } catch { $ui.FolderHint.Foreground='#B3342F'; $ui.FolderHint.Text=$_.Exception.Message }
+}
+function Update-Stats {
+    $n=$state.History.Count
+    $bad=@($state.History | Where-Object { $_.Status -eq '失败' }).Count
+    $done=@($state.History | Where-Object { $_.Status -eq '已处理' }).Count
+    $ui.Stats.Text="本次 $n 项   ·   已处理 $done   ·   失败 $bad"
+    $ui.Retry.ToolTip="每次重试最早的 $TgMaxLinks 个失败任务，沿用原目录。"
+    $ui.JobCount.Text=if ($n) {"$n"} else {''}
+    Set-Visible $ui.NoJobs ($n -eq 0)
+}
+function Set-JobState($Job,[string]$Value) {
+    if (!$Job -or $Job.Query) { return }
+    $Job.Status=$Value
+    Set-Badge $Job.View $Value
+    foreach ($r in $state.Rows) {
+        if ($r.TaskId -eq $Job.Id) { Set-Badge $r $Value }
+    }
+    Update-Stats
+}
+function Add-DownloadJob([array]$Rows) {
+    $r=$Rows[0]
+    $folder=Get-TgFolderName $r.Key $state.Names
+    $dest=[IO.Path]::Combine($PSScriptRoot,'downloads',$folder)
+    $task=@{Id=[guid]::NewGuid();Key=$r.Key;Folder=$folder;Dest=$dest;Status='排队中';Attempts=0;Album=$false}
+    if ($state.Source -eq 'Links') {
+        $task.Link=$r.Data.Url
+        $task.Album=[bool]$r.Data.Album
+        $task.Label=$task.Link
+    } else {
+        # A retry keeps only checked media IDs and names. Captions stay in the current preview.
+        $media=@(foreach ($one in $Rows) { [pscustomobject]@{Id=$one.Data.Id;Name=$one.Data.Name} })
+        $task.Selection=@{PeerId=$state.Preview.PeerId;Media=$media}
+        $task.Label=if ($media.Count -eq 1) { $media[0].Name } else { "$($state.Preview.Label) · $($media.Count) 个附件" }
+    }
+    foreach ($one in $Rows) { $one.TaskId=$task.Id }
+    $task.View=New-DisplayRow $null $task.Label $r.Key $r.Key -Job
+    [void]$state.History.Add($task)
+    $state.Queue.Enqueue($task)
+    Set-JobState $task '排队中'
+}
+function New-TempList {
+    $state.Temp=[IO.Path]::Combine([IO.Path]::GetTempPath(),'tg-picker-'+[guid]::NewGuid().ToString('N')+'.json')
+}
+function Clear-TempList {
+    if ($state.Temp) {
+        [IO.File]::Delete($state.Temp)
+        $state.Temp=$null
+    }
+}
+function Set-Idle {
+    $timer.Stop()
+    $state.Busy=$false
+    $state.Current=$state.Starting=$null
+    $ui.Clock.Text=''
+    $ui.Progress.IsIndeterminate=$false
+    Update-Actions
+    try { Clear-TempList } catch { Show-Failure "清理临时清单失败，请检查 $($state.Temp)" }
+}
+function Stop-Current([string]$Reason,[switch]$ErrorStop) {
+    $timer.Stop()
+    $c=$state.Current
+    $job=$state.Starting
+    if ($c) {
+        $job=$c.Job
+        try {
+            if (!$c.Process.HasExited) { $c.Process.Kill(); $c.Process.WaitForExit() }
+            $c.Process.Dispose()
+        } catch { $timer.Start(); Show-Failure $_.Exception.Message; return }
+    }
+    $value=if ($ErrorStop) { '失败' } else { '已停止' }
+    Set-JobState $job $value
+    while ($state.Queue.Count) { Set-JobState ($state.Queue.Dequeue()) '已停止' }
+    $state.Outcome=$true
+    Set-Idle
+    Show-Failure $Reason
+}
+function Start-Next {
+    $job=$state.Queue.Dequeue()
+    $state.Starting=$job
+    $params=@('-t',[string]$state.Options.Threads,'-l',[string]$state.Options.Limit)
+    if ($state.Options.Proxy) { $params+=@('--proxy',$state.Options.Proxy) }
+    if ($job.Query) {
+        New-TempList
+        $params+=$job.Query.Args+@('-o',$state.Temp)
+    } else {
+        $job.Attempts++
+        $job.View.Detail.Text=(Get-Date -Format 'HH:mm:ss')+"   ·   $($job.Key)   ·   第 $($job.Attempts) 次"
+        Set-JobState $job '传输中'
+        $params+=@('dl','-d',$job.Dest,'--restart')
+        if ($job.Link) { $params+=@('-u',$job.Link) }
+        else {
+            New-TempList
+            $ids=@(foreach ($m in $job.Selection.Media) { $m.Id })
+            Write-TgSelection $job.Selection $ids $state.Temp
+            $params+=@('-f',$state.Temp)
+        }
+        # On tdl 0.19.2, skipping all files in a grouped album can block the iterator.
+        if ($job.Album) { $params+='--group' } else { $params+='--skip-same' }
+        Add-LogLine "保存到 $($job.Dest)"
+    }
+    $info=[Diagnostics.ProcessStartInfo]::new()
+    $info.WorkingDirectory=$PSScriptRoot
+    $info.FileName=Join-Path $PSScriptRoot 'tdl.exe'
+    $info.Arguments=($params | ForEach-Object {
+        if ($_ -match '["\r\n]' -or $_.EndsWith('\')) { throw '无效的程序参数。' }
+        '"'+$_+'"'
+    }) -join ' '
+    $info.UseShellExecute=$false
+    $info.CreateNoWindow=$true
+    $info.RedirectStandardInput=$info.RedirectStandardOutput=$info.RedirectStandardError=$true
+    $info.StandardOutputEncoding=$info.StandardErrorEncoding=[Text.Encoding]::UTF8
+    $proc=[Diagnostics.Process]::Start($info)
+    $c=@{Process=$proc;Job=$job;Clock=[Diagnostics.Stopwatch]::StartNew()}
+    $state.Current=$c
+    $state.Starting=$null
+    $proc.StandardInput.Close()
+    $c.Out=$proc.StandardOutput.ReadLineAsync()
+    $c.Err=$proc.StandardError.ReadLineAsync()
+    $ui.Progress.IsIndeterminate=($state.Total -eq 1)
+    $ui.Progress.Value=100*$state.Done/$state.Total
+    $title=if ($job.Query) { "查询中 · $($job.Label)" } else { "传输 $($state.Done+1) / $($state.Total)  ·  $($job.Label)" }
+    Set-Notice $title
+    Add-LogLine $title
+    $timer.Start()
+}
+function Start-Batch {
+    if (!$state.Queue.Count) { return }
+    $state.Failed=$state.Done=0
+    $state.Total=$state.Queue.Count
+    $state.Busy=$true
+    $state.Timer=[Diagnostics.Stopwatch]::StartNew()
+    $ui.Clock.Text='00:00'
+    Update-Actions
+    $ui.JobScroll.ScrollToEnd()
+    Start-Next
+}
+function Start-Preview {
+    if ($state.Busy -or $state.Page -notin 'Peer','Thread') { return }
+    try {
+        Reset-Lookup
+        $mode=if ($state.Source -eq 'Peer') { @('peer','saved')[$ui.Mode.SelectedIndex] }
+              else { @('replies','comment','topic')[$ui.Mode.SelectedIndex] }
+        $amount=if ($mode -eq 'comment') { 1 } else { Get-OptionNumber $ui['Count'].Text $TgMaxCount '查询条数' }
+        $q=New-TgQuery $mode $ui.Target.Text $amount $ui.Until.Text $ui.WithContent.IsChecked
+        $state.Queue.Enqueue(@{Query=$q;Label="$($q.Label) · 最多 $($q.Count) 条"})
+        Start-Batch
+    } catch { Stop-Current $_.Exception.Message -ErrorStop }
+}
+function Start-Download {
+    if ($state.Busy -or $state.Page -ne $state.Source) { return }
+    try {
+        $selected=@(Get-CheckedRows)
+        if (!$selected.Count) { return }
+        if ($state.Source -eq 'Links') {
+            foreach ($r in $selected) { Add-DownloadJob @($r) }
+        } else { Add-DownloadJob $selected }
+        Start-Batch
+    } catch { Stop-Current $_.Exception.Message -ErrorStop }
+}
+function Retry-Downloads {
+    if ($state.Busy) { return }
+    try {
+        foreach ($task in $state.History) {
+            if ($task.Status -eq '失败') {
+                $state.Queue.Enqueue($task)
+                Set-JobState $task '排队中'
+                if ($state.Queue.Count -ge $TgMaxLinks) { break }
+            }
+        }
+        Start-Batch
+    } catch { Stop-Current $_.Exception.Message -ErrorStop }
+}
+function Read-OutputLines($c,$key,$reader) {
+    $last=''
+    for ($k=0; $k -lt 180 -and $null -ne $c[$key] -and $c[$key].IsCompleted; $k++) {
+        $line=$c[$key].GetAwaiter().GetResult()
+        if ($null -eq $line) { $c[$key]=$null; break }
+        $c[$key]=$reader.ReadLineAsync()
+        if (!$line.Trim()) { continue }
+        if ($line -match 'FLOOD_WAIT') { $c.Flood=$true }
+        if ($key -eq 'Err' -or $line -match 'error|fail|skipped|flood.wait') {
+            Add-LogLine $line
+        } else { $last=$line }
+    }
+    if ($last -and !$c.Job.Query) { Add-LogLine $last }
+}
+function Update-Task {
+    $c=$state.Current
+    if (!$c) { return }
+    $ui.Clock.Text=$state.Timer.Elapsed.ToString('hh\:mm\:ss')
+    if ($c.Job.Query -and $c.Clock.Elapsed.TotalSeconds -ge $TgQuerySeconds -and !$c.Process.HasExited) {
+        Stop-Current "查询已超过 $TgQuerySeconds 秒，请检查代理或稍后手动重试。"
+        return
+    }
+    Read-OutputLines $c 'Out' $c.Process.StandardOutput
+    Read-OutputLines $c 'Err' $c.Process.StandardError
+    if (!$c.Process.HasExited -or $null -ne $c.Out -or $null -ne $c.Err) { return }
+    $code=$c.Process.ExitCode
+    $c.Process.Dispose()
+    $state.Current=$null
+    if ($c.Job.Query) {
+        if ($code -eq 0) {
+            Show-Preview $c.Job.Query
+            if ($state.Page -eq 'Queue') { Set-Notice "查询结束，找到 $($state.Rows.Count) 个附件" '点击「返回下载」核对附件。' }
+        }
+        else { Show-Failure "查询失败（$code），请检查 tdl 登录、聊天权限或代理。" }
+        Set-Idle
+        return
+    }
+    $state.Done++
+    if ($code -ne 0) {
+        $state.Failed++
+        Set-JobState $c.Job '失败'
+        Add-LogLine "任务 $($state.Done) 返回错误 $code"
+    } else { Set-JobState $c.Job '已处理' }
+    Clear-TempList
+    if ($c.Flood -and $code -ne 0) {
+        Stop-Current "Telegram 已限流，已停止后续任务。请按日志提示等待后再操作。"
+        return
+    }
+    if ($state.Queue.Count) { Start-Next; return }
+    $state.Outcome=$true
+    $duration=$ui.Clock.Text
+    Set-Idle
+    if ($state.Failed) { Show-Failure "$($state.Total) 个任务中有 $($state.Failed) 个失败，可到「传输任务」手动重试。" }
+    else { Set-Notice "已处理 $($state.Done) 个任务   ·   用时 $duration" '包含 tdl 跳过的项目。具体输出请查看「传输任务」。' '#08785D' }
+}
+
+function Set-Selection([string]$Mode) {
+    if ($state.Busy) { return }
+    foreach ($r in @(Get-VisibleRows)) {
+        $r.Tick.IsChecked=switch ($Mode) {
+            'Video' { $r.Data.Name -match $TgVideoPattern }
+            'Invert' { !$r.Tick.IsChecked }
+            'SelectAll' { $true }
+            default { $false }
+        }
+    }
+    $state.Outcome=$false
+    Update-Actions
+}
+function Request-Paste {
+    try {
+        $s=[Windows.Clipboard]::GetText().Trim()
+        if (!$s) { return }
+        if ($state.Source -eq 'Links') {
+            $ui.Links.Text=($ui.Links.Text.Trim()+[Environment]::NewLine+$s).Trim()
+            $ui.Links.ScrollToEnd()
+        } else { $ui.Target.Text=$s }
+    } catch { Show-Failure '剪贴板暂不可用。' }
+}
+foreach ($key in $pages.Keys) { $ui['Nav'+$key].Add_Click({param($sender,$e) Set-Page $sender.Name.Substring(3) }) }
+foreach ($n in 'SelectAll','SelectNone','Invert','Video') { $ui[$n].Add_Click({param($sender,$e) Set-Selection $sender.Name}) }
+$ui.GoBack.Add_Click({ Set-Page $state.Source })
+$ui.Folders.Add_Click({ Open-FolderEditor })
+$ui.Which.Add_SelectionChanged({
+    if ($ui.Which.SelectedIndex -ge 0) { $ui.FolderField.Text=Get-TgFolderName $ui.Which.SelectedItem $state.Names }
+})
+$ui.SaveFolder.Add_Click({ Save-FolderEditor })
+$ui.ResetFolder.Add_Click({ $ui.FolderField.Text=$ui.Which.SelectedItem })
+$ui.CancelFolder.Add_Click({ Set-Visible $ui.NameDialog $false })
+$ui.Save.Add_Click({ Save-Options })
+$ui.Defaults.Add_Click({ Show-Options @{Proxy='http://127.0.0.1:7890';Threads=16;Limit=4;Count=30} })
+$ui.HelpButton.Add_Click({
+    try {
+        $file=Join-Path $PSScriptRoot 'TG-使用与消息类型.md'
+        Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'notepad.exe') -ArgumentList ('"'+$file+'"') -WindowStyle Normal
+    } catch { Show-Failure $_.Exception.Message }
+})
+$ui.Filter.Add_TextChanged({ Update-Filter })
+$ui.Links.Add_TextChanged({ Update-Links })
+$ui.Album.Add_Click({ Update-Links })
+$ui.ClearLinks.Add_Click({ $ui.Links.Clear() })
+$ui.Paste.Add_Click({ Request-Paste })
+$ui.Append.Add_Click({ Request-Paste })
+$ui.Mode.Add_SelectionChanged({ Reset-Lookup })
+foreach ($n in 'Target','Count','Until') { $ui[$n].Add_TextChanged({ Reset-Lookup }) }
+$ui.WithContent.Add_Click({ Reset-Lookup })
+$ui.Search.Add_Click({ Start-Preview })
+$ui.Go.Add_Click({ Start-Download })
+$ui.Stop.Add_Click({ Stop-Current '已停止当前操作并取消其余任务。中断下载可能留下部分文件。' })
+$ui.Retry.Add_Click({ Retry-Downloads })
+$ui.ClearLog.Add_Click({ $ui.Log.Clear() })
+$ui.ClearJobs.Add_Click({
+    if ($state.Busy) {return}
+    $state.History.Clear()
+    $ui.Jobs.Children.Clear()
+    $ui.Log.Clear()
+    foreach ($r in $state.Rows) { $r.TaskId=$null; Set-Badge $r '待选择' }
+    Update-Stats
+    Update-Actions
+    Set-Notice '已清空本次传输记录和日志' '没有更改下载文件。'
+})
+$form.Add_PreviewKeyDown({
+    param($sender,$e)
+    if ($ui.NameDialog.IsVisible) {
+        if ($e.Key -eq 'Escape') { Set-Visible $ui.NameDialog $false; $e.Handled=$true }
+        elseif ($e.Key -eq 'Return' -and !$ui.Which.IsDropDownOpen) { Save-FolderEditor; $e.Handled=$true }
+        return
+    }
+    if ($state.Busy -or $state.Source -ne $state.Page) { return }
+    if ([Windows.Input.Keyboard]::Modifiers -eq 'Control') {
+        if ($e.Key -eq 'F') { [void]$ui.Filter.Focus(); $ui.Filter.SelectAll(); $e.Handled=$true }
+        if ($e.Key -eq 'Return') {
+            if ($state.Page -ne 'Links' -and !$state.Preview) { Start-Preview }
+            elseif ($ui.Go.IsEnabled) { Start-Download }
+            $e.Handled=$true
+        }
+    } elseif ($e.Key -eq 'Escape') { $ui.Filter.Clear() }
+})
+$timer.Add_Tick({ try { Update-Task } catch { Stop-Current $_.Exception.Message -ErrorStop } })
+$form.Add_Closing({
+    param($sender,$e)
+    if ($state.Busy) { $e.Cancel=$true; $ui.Status.Text='任务还在运行，请先停止或等待结束。' }
+})
+function Show-Downloader {
+    $lock=[Threading.Mutex]::new($false,'Local\TdlDesktopPicker')
+    $acquired=$false
+    try {
+        try { $acquired=$lock.WaitOne(0) } catch [Threading.AbandonedMutexException] { $acquired=$true }
+        if (!$acquired) { [void][Windows.MessageBox]::Show('下载助手已打开，请使用现有窗口。'); return }
+        $state.Names=Read-TgFolderNames $folderConfig
+        Update-Stats
+        Set-Page 'Links'
+        if ([IO.File]::Exists($settingsPath)) {
+            try { $state.Options=Read-Options ([IO.File]::ReadAllText($settingsPath) | ConvertFrom-Json) }
+            catch { Show-Failure '偏好设置不可用，本次使用默认值。' }
+        }
+        [void]$form.ShowDialog()
+    } finally {
+        $timer.Stop()
+        if ($acquired) { $lock.ReleaseMutex() }
+        $lock.Dispose()
+    }
+}
+if ($MyInvocation.InvocationName -ne '.') {
+    try { Show-Downloader } catch { [void][Windows.MessageBox]::Show($_.Exception.Message,'TG 下载助手') }
+}

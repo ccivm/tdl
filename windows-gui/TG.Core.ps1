@@ -1,0 +1,239 @@
+﻿# Compatible with Windows PowerShell 5.1. No filesystem or network activity on import.
+$TgMaxCount = 100
+$TgMaxLinks = 30
+$TgQuerySeconds = 30
+$TgVideoPattern = '\.(mp4|m4v|mov|mkv|avi|webm|flv|ts|m2ts|mts|mpeg|mpg|wmv|3gp|3g2|ogv|vob|rmvb|asf|mxf|f4v|hevc|h264|h265)$'
+
+function Get-TgId([string]$Number) {
+    if ($Number -notmatch '^[1-9][0-9]{0,9}$' -or [long]$Number -gt 2147483647) {
+        throw '消息和话题编号须为正整数（最大 2147483647）。'
+    }
+    return [int]$Number
+}
+
+function Get-TgPeer([string]$Name) {
+    if ($Name -match '^[1-9][0-9]{0,15}$' -and [long]$Name -le 4503599627370495) { return $Name }
+    if ($Name -notmatch '^[a-zA-Z][a-zA-Z0-9_]{2,31}$' -or
+        $Name -match '^(joinchat|addlist|share|login|proxy|socks|boost|iv|addstickers|addemoji|giftcode|invoice|setlanguage|bg|confirmphone|addtheme|addemoji|m|nft|contact|addstyle|addtodolist|premium_offer|user|resolve|privatepost|publicvoicechat|videochat|settings|msg_url)$') {
+        throw '请输入 Telegram 用户名或 tdl 正数聊天 ID。邀请、分享、登录和代理链接不可用。'
+    }
+    return $Name.ToLowerInvariant()
+}
+
+function Get-TgSourceKey([string]$PeerName, [string]$Mode) {
+    if ($Mode -eq 'saved') { return '我的收藏夹' }
+    $key=Get-TgPeer $PeerName
+    if ($key -match '^[0-9]+$') { return "ID_$key" }
+    return "@$key"
+}
+
+function Get-TgFolderName([string]$Key, [hashtable]$Names) {
+    $name=if ($Names.ContainsKey($Key)) { [string]$Names[$Key] } else { $Key }
+    # Always one Windows directory component, never a path supplied by the user.
+    $name=$name.Trim()
+    if (!$name -or $name.Length -gt 64 -or $name -match '[<>:"/\\|?*\x00-\x1F]|\.$' -or
+        $name -match '^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])\s*(\.|$)') {
+        throw '请填写 1 至 64 个字符的合法文件夹名，不含路径、保留名或末尾句点。'
+    }
+    return $name
+}
+
+function Read-TgFolderNames([string]$Path) {
+    $names=@{}
+    if ([IO.File]::Exists($Path)) {
+        $data=[IO.File]::ReadAllText($Path) | ConvertFrom-Json -ErrorAction Stop
+        if ($data -isnot [pscustomobject]) { throw '目录设置文件格式错误。' }
+        foreach ($prop in $data.PSObject.Properties) {
+            if ($prop.Value -isnot [string]) { throw '目录设置包含无效名称。' }
+            $names[$prop.Name]=$prop.Value
+            $names[$prop.Name]=Get-TgFolderName $prop.Name $names
+        }
+    }
+    return $names
+}
+
+function Save-TgFolderName([string]$Path,[hashtable]$Names,[string]$Key,[string]$Value) {
+    $copy=$Names.Clone()
+    $copy[$Key]=$Value.Trim()
+    $name=Get-TgFolderName $Key $copy
+    if ($name -ceq $Key) { $copy.Remove($Key) }
+    $temp=$Path+'.'+[guid]::NewGuid().ToString('N')+'.tmp'
+    try {
+        [IO.File]::WriteAllText($temp,(ConvertTo-Json -InputObject $copy),[Text.UTF8Encoding]::new($false))
+        if ([IO.File]::Exists($Path)) { [IO.File]::Replace($temp,$Path,[NullString]::Value) }
+        else { [IO.File]::Move($temp,$Path) }
+    } finally { [IO.File]::Delete($temp) }
+    return $copy
+}
+
+function ConvertFrom-TgLink([string]$Value, [switch]$PeerOnly) {
+    $s = $Value.Trim()
+    if ($PeerOnly -and $s -match '^@?([a-zA-Z0-9_]+)$') { return Get-TgPeer $Matches[1] }
+    if ($s -notmatch '^[a-z]+://') { $s='https://' + $s }
+    if ($s -match '[\s\\]' -or $s -match '/\.{1,2}(/|$)' -or $s.Length -gt 4096) {
+        throw '请一次指定一个聊天，或检查链接格式。'
+    }
+    $uri = [uri]$s
+    if (!$uri.IsAbsoluteUri -or $uri.UserInfo -or !$uri.IsDefaultPort) { throw '链接地址无效。' }
+    $q = @{}
+    foreach ($part in ($uri.Query.TrimStart('?') -split '&')) {
+        if (!$part) { continue }
+        $pair = $part -split '=',2
+        $key = [uri]::UnescapeDataString($pair[0])
+        if ($q.ContainsKey($key)) { throw '链接参数重复，请重新复制。' }
+        $q[$key] = [uri]::UnescapeDataString([string]$pair[1])
+    }
+    $path = $uri.AbsolutePath.Trim('/')
+    $inner = $false
+    $topic = $null
+    $post = $null
+    if ($uri.Scheme -eq 'tg') {
+        if ($path) { throw '无法识别此 tg 链接。' }
+        switch ($uri.Host) {
+            'privatepost' { $inner=$true; $peer=$q.channel }
+            'resolve' { $peer=$q.domain }
+            'user' { if ($PeerOnly -and $q.id -match '^[1-9][0-9]*$') { return Get-TgPeer $q.id }; throw '用户资料请在无链接模式打开。' }
+            default { throw '此 tg 链接不指向聊天或消息。' }
+        }
+        $post=$q.post
+    } elseif ($uri.Scheme -in 'http','https') {
+        if ($uri.Host -match '^([a-z][a-z0-9_]{2,31})\.t\.me$' -and $uri.Host -ne 'www.t.me') {
+            $path=($uri.Host.Split('.')[0] + '/' + $path).TrimEnd('/')
+        } elseif ($uri.Host -notmatch '^(www\.)?(t\.me|telegram\.me|telegram\.dog)$') {
+            throw '只接受 Telegram 链接。'
+        }
+        if ($path -match '^s/([^/]+/[0-9]+)$') { $path=$Matches[1] }
+        if ($path -match '^[^/]+/s/[0-9]+$') { throw '这是限时动态，不是聊天附件。' }
+        if ($path -match '^c/([0-9]+)(?:/([0-9]+))?/([0-9]+)$') {
+            $inner=$true; $peer=$Matches[1]; $topic=$Matches[2]; $post=$Matches[3]
+        } elseif ($path -match '^([a-z][a-z0-9_]{2,31})(?:(?:/([0-9]+))?/([0-9]+))?$') {
+            $peer=$Matches[1]; $topic=$Matches[2]; $post=$Matches[3]
+        } else { throw '无法识别此路径。邀请、外部播放器、小程序和网页链接不能当作媒体消息。' }
+    } else { throw '不支持该链接协议。' }
+    if ($inner -and $peer -notmatch '^[1-9][0-9]+$') { throw '私有频道 ID 格式不正确。' }
+    $peer=Get-TgPeer $peer
+    if ($PeerOnly) {
+        if ($post -or $inner -or $q.ContainsKey('comment') -or $q.ContainsKey('thread')) {
+            throw '这里需要一个用户名或聊天 ID。具体消息请用「消息链接」或「评论与话题」。'
+        }
+        return $peer
+    }
+    if (!$post) { throw '这是聊天或启动链接。请切换到「机器人与私聊」，按用户名列出媒体。' }
+    $post=Get-TgId $post
+    if ($q.ContainsKey('thread')) {
+        $root=Get-TgId $q.thread
+        if ($topic -and [long]$topic -ne $root) { throw '链接中的两个话题编号不一致。' }
+        $topic=$root
+    }
+    if ($topic) { $topic=Get-TgId $topic }
+    $comment=$null
+    if ($q.ContainsKey('comment')) { $comment=Get-TgId $q.comment }
+    if ($q.ContainsKey('story') -or $q.ContainsKey('start') -or $q.ContainsKey('startapp')) { throw '动态、机器人启动和小程序链接不是普通消息。' }
+    $base=if ($inner) { "c/$peer" } else { $peer }
+    $link="https://t.me/$base/$post"
+    if ($comment) { $link+="?comment=$comment" }
+    [pscustomobject]@{Peer=$peer; Post=$post; Topic=$topic; Comment=$comment; Private=$inner; Single=$q.ContainsKey('single'); Link=$link}
+}
+
+function Get-TgDirectPlan([string]$Value,[bool]$Album) {
+    $seen=@{}
+    $items=@($Value.Trim() -split '[\s，,；;。]+' | Where-Object { $_ })
+    if (!$items.Count -or $items.Count -gt $TgMaxLinks) { throw "请粘贴 1 至 $TgMaxLinks 条消息链接，用空格或换行分隔。" }
+    foreach ($s in $items) {
+        $item=ConvertFrom-TgLink $s
+        if ($item.Private -and $item.Comment) {
+            throw '私有帖的评论请使用「评论与话题」并选「仅链接中的这条评论」，避免 tdl 误读私有链接。'
+        }
+        $group=$Album -and !$item.Single
+        if ($seen.ContainsKey($item.Link)) {
+            if (!$group) { $seen[$item.Link].Album=$false }
+            continue
+        }
+        $seen[$item.Link]=[pscustomobject]@{Url=$item.Link;Album=$group;SourceKey=(Get-TgSourceKey $item.Peer 'link')}
+        $seen[$item.Link]
+    }
+}
+
+function New-TgQuery {
+    param([string]$Mode,[string]$Value,[int]$Count=30,[string]$Until='',[bool]$Content=$false)
+    if ($Count -lt 1 -or $Count -gt $TgMaxCount) {throw "一次只能请求 1 至 $TgMaxCount 条消息。"}
+    $a=@('chat','export','--all')
+    $peer=''
+    $target=''
+    switch ($Mode) {
+        'saved' { $target='收藏夹' }
+        'peer' {
+            $peer=ConvertFrom-TgLink $Value -PeerOnly
+            $target=$peer
+            $a+=@('-c',$peer)
+        }
+        {$_ -in 'replies','comment','topic'} {
+            $item=ConvertFrom-TgLink $Value
+            $peer=$item.Peer
+            $a+=@('-c',$peer)
+            if ($Mode -eq 'comment') {
+                if (!$item.Comment) { throw '请提供带 ?comment=编号 的链接。' }
+                $Count=1
+                $Until=[string]$item.Comment
+            }
+            if ($Mode -eq 'topic' -or ($item.Topic -and !$item.Comment)) {
+                $root=if ($item.Topic) { $item.Topic } else { $item.Post }
+                $a+=@('--topic',"$root")
+                $target="$peer · 话题 $root"
+            } else {
+                $a+=@('--reply',"$($item.Post)")
+                $target="$peer · 帖子 $($item.Post) 的回复"
+            }
+        }
+        default {throw '未知查询模式。'}
+    }
+    $lo=0; $hi=0
+    if ($Until.Trim()) {
+        $hi=Get-TgId $Until.Trim()
+        $lo=[math]::Max(1,($hi-$Count+1))
+        $a+=@('-T','id','-i',"$lo,$hi")
+    } else {
+        # Count ordinary messages before filtering out text. Never use unbounded time export.
+        $a+=@('-T','last','-i',"$Count")
+    }
+    if ($Content) { $a+='--with-content' }
+    [pscustomobject]@{Args=$a; Count=$Count; Label=$target; Lo=$lo; Hi=$hi; Content=$Content; Peer=$peer; Mode=$Mode}
+}
+
+function Read-TgPreview($Query,[string]$Path) {
+    $info=[IO.FileInfo]::new($Path)
+    if (!$info.Exists -or $info.Length -gt 8388608) { throw '预览清单缺失或过大，请缩小范围。' }
+    $obj=[IO.File]::ReadAllText($Path,[Text.Encoding]::UTF8) | ConvertFrom-Json -ErrorAction Stop
+    if ("$($obj.id)" -notmatch '^[1-9][0-9]{0,15}$' -or $obj.messages -isnot [array] -or $obj.messages.Count -gt $Query.Count) {
+        throw '清单格式或返回数量不符合请求，已停止。'
+    }
+    if ($Query.Mode -eq 'peer' -and $Query.Peer -match '^[0-9]+$' -and "$($obj.id)" -ne $Query.Peer) { throw '返回的聊天 ID 与请求不一致。' }
+    $seen=@{}
+    $media=@(foreach ($m in $obj.messages) {
+        $id=Get-TgId $m.id
+        if ($Query.Hi -and ($id -lt $Query.Lo -or $id -gt $Query.Hi)) { throw '收到范围之外的消息，已停止。' }
+        if ($m.type -ne 'message' -or !$m.file -or $seen.ContainsKey($id)) { continue }
+        $seen[$id]=$true
+        $date=''; $note=''
+        if ($Query.Content) {
+            if ($m.date) { $date=[DateTimeOffset]::FromUnixTimeSeconds([long]$m.date).LocalDateTime.ToString('yyyy-MM-dd HH:mm') }
+            $note=([string]$m.text -replace '\s+',' ').Trim()
+            if ($note.Length -gt 160) { $note=$note.Substring(0,160)+'…' }
+        }
+        [pscustomobject]@{Id=$id;Name=[string]$m.file;Date=$date;Note=$note}
+    })
+    # A comment's actual download peer may be a linked discussion group.
+    # Keep it under the original channel, but keep the actual ID for tdl.
+    $key=Get-TgSourceKey $Query.Peer $Query.Mode
+    [pscustomobject]@{PeerId=[long]$obj.id; Total=$obj.messages.Count; Media=$media; Label=$Query.Label; SourceKey=$key}
+}
+
+function Write-TgSelection($Preview,[int[]]$Ids,[string]$Path) {
+    if (!$Ids.Count -or $Ids.Count -gt $TgMaxCount) { throw '请先勾选媒体。' }
+    $messages=@(foreach ($m in $Preview.Media) {
+        if ($Ids -contains $m.Id) { [ordered]@{id=$m.Id;type='message';file=$m.Name} }
+    })
+    if ($messages.Count -ne $Ids.Count) { throw '所选消息与当前预览不符，请重新查询。' }
+    $data=[ordered]@{id=$Preview.PeerId;messages=$messages} | ConvertTo-Json -Depth 5 -Compress
+    [IO.File]::WriteAllText($Path,$data,[Text.UTF8Encoding]::new($false))
+}

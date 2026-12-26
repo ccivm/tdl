@@ -1,0 +1,8 @@
+# Local downloads, account data and user preferences
+/downloads/
+/.tdl/
+/*.exe
+/*.json
+/*.tmp
+/*.log
+/*.session
