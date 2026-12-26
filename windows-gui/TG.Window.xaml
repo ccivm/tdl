@@ -123,7 +123,7 @@
      <Button Name="NavSettings" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE713;"/><TextBlock Text="偏好设置"/></StackPanel></Button>
     </StackPanel>
     <StackPanel Grid.Row="2" Margin="4,0,4,22">
-     <Button Name="HelpButton" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE897;"/><TextBlock Text="使用说明"/></StackPanel></Button>
+     <Button Name="NavHelp" Style="{StaticResource Nav}" ToolTip="查看内置说明（F1）"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE897;"/><TextBlock Text="使用说明"/><TextBlock Text="F1" Margin="20,0,0,0" FontSize="12"/></StackPanel></Button>
      <Border Background="#1C3151" CornerRadius="11" Padding="15" Margin="0,8,0,0">
       <StackPanel>
        <StackPanel Orientation="Horizontal"><Ellipse Fill="#5ED5BF" Height="7" Width="7" Margin="0,0,9,0"/><TextBlock Text="仅手动查询" Foreground="#DFEAF9" FontWeight="SemiBold" FontSize="13"/></StackPanel>
@@ -268,6 +268,28 @@
      </Border>
     </StackPanel>
    </ScrollViewer>
+   <Border Grid.Row="1" Name="HelpPage" Visibility="Collapsed" Style="{StaticResource Card}">
+    <Grid>
+     <Grid.RowDefinitions><RowDefinition Height="66"/><RowDefinition/></Grid.RowDefinitions>
+     <DockPanel Margin="17,0">
+      <Button DockPanel.Dock="Right" Name="ClearHelp" Content="清除" Margin="10,0,0,0"/>
+      <TextBox Name="HelpSearch" Height="36" MaxLength="100" Tag="搜索全部章节，例如：机器人、评论、归档、代理（Ctrl + F）"/>
+     </DockPanel>
+     <Grid Grid.Row="1">
+      <Grid.ColumnDefinitions><ColumnDefinition Width="188"/><ColumnDefinition/></Grid.ColumnDefinitions>
+      <Border BorderBrush="#E1E9F3" BorderThickness="0,1,1,0" CornerRadius="0,0,0,14" Background="#F8FAFD" Padding="10,12">
+       <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Name="HelpTopics"/>
+       </ScrollViewer>
+      </Border>
+      <Border Grid.Column="1" BorderBrush="#E1E9F3" BorderThickness="0,1,0,0" Margin="0,0,0,9">
+       <ScrollViewer Name="HelpScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+        <StackPanel Name="HelpBody" Margin="21,15,20,15"/>
+       </ScrollViewer>
+      </Border>
+     </Grid>
+    </Grid>
+   </Border>
    <Border Grid.Row="2" Margin="0,16,0,0" Style="{StaticResource Card}" Padding="17,13">
     <DockPanel>
      <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" Margin="14,0,0,0">

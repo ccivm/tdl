@@ -38,6 +38,7 @@ $pages=@{
     Thread=@('评论与话题','从一条帖子或话题链接中选择需要的回复附件。')
     Queue=@('传输任务','仅显示本次窗口内的任务。重试需要手动点击，不会再次查询聊天。')
     Settings=@('偏好设置','保存后用于接下来的任务。已下载的文件不受影响。')
+    Help=@('使用说明','按章节阅读，或搜索全部说明。查看帮助不会查询 Telegram。')
 }
 function Set-Visible($Control,[bool]$Visible) {
     $Control.Visibility=if ($Visible) { 'Visible' } else { 'Collapsed' }
@@ -235,8 +236,127 @@ function Show-Preview($Query) {
         Set-Notice '没有找到附件' '网页播放器和菜单按钮可能没有实际视频附件。'
     }
 }
+# These are the Markdown constructs used in the bundled guide. Content is
+# rendered as WPF text, never parsed as XAML or executed as PowerShell.
+function Initialize-Guide {
+    try {
+        $path=Join-Path $PSScriptRoot 'TG-使用与消息类型.md'
+        $sections=[ordered]@{}
+        $topic=''; $inTable=$false
+        foreach ($line in [IO.File]::ReadAllLines($path)) {
+            if ($line -match '^## (.+)') {
+                $topic=$Matches[1].Trim()
+                $inTable=$false
+                $sections[$topic]=@()
+                continue
+            }
+            if (!$topic -or !$line.Trim()) { continue }
+            $s=$line.Trim()
+            if ($s.StartsWith('|')) {
+                if ($s -match '^\|[\s\-:|]+$') { continue }
+                if (!$inTable) { $inTable=$true; continue }
+                $cells=$s.Trim('|').Split('|')
+                $s='**'+$cells[0].Trim().Replace('`','')+'**'+[Environment]::NewLine+($cells[1..($cells.Length-1)].Trim() -join '　')
+            } else { $inTable=$false }
+            $sections[$topic]+=($s -replace '^- ','')
+        }
+        if (!$sections.Count) { throw '未找到说明章节。' }
+        $state.Guide=$sections
+        $state.Topic=@($sections.Keys)[0]
+        $ui.HelpTopics.Children.Clear()
+        foreach ($title in $sections.Keys) {
+            $b=[Windows.Controls.Button]::new()
+            $b.Content=$title
+            $b.Height=38
+            $b.Margin='0,2'
+            $b.HorizontalContentAlignment='Left'
+            $b.Add_Click({
+                param($sender,$e)
+                $state.Topic=$sender.Content
+                if ($ui.HelpSearch.Text) { $ui.HelpSearch.Clear() } else { Update-Guide }
+            })
+            [void]$ui.HelpTopics.Children.Add($b)
+        }
+        Update-Guide
+    } catch {
+        $state.Guide=$null
+        $ui.HelpBody.Children.Clear()
+        Add-HelpText '说明暂时无法显示' '' -Heading
+        Add-HelpText '请将 TG-使用与消息类型.md 放在 TG.cmd 旁边，再次点击使用说明。' ''
+        Add-LogLine $_.Exception.Message
+    }
+}
+function Add-HelpText([string]$Line,[string]$Term,[switch]$Heading) {
+    $block=[Windows.Controls.TextBlock]::new()
+    $block.TextWrapping='Wrap'
+    $block.TextTrimming='None'
+    $block.LineHeight=25
+    $block.Margin='0,3,0,10'
+    $block.Foreground='#364E6A'
+    if ($Heading) {
+        $block.FontSize=18; $block.FontWeight='Bold'; $block.Foreground='#183358'
+    }
+    $pattern='(\*\*[^*]+\*\*|`[^`]+`|\[[^\]]+\]\([^)]+\))'
+    foreach ($piece in [regex]::Split($Line,$pattern)) {
+        if (!$piece) { continue }
+        $value=$piece; $url=''; $kind=''
+        if ($piece.StartsWith('**')) { $value=$piece.Trim('*'); $kind='bold' }
+        elseif ($piece.StartsWith('`')) { $value=$piece.Trim('`'); $kind='code' }
+        elseif ($piece -match '^\[(.+?)\]\((.+)\)$') {
+            $value=$Matches[1]; $href=$Matches[2]
+            if ($href -match '^https://(core\.telegram\.org|github\.com|docs\.iyear\.me)/') { $url=$href }
+        }
+        $parts=if ($Term) { [regex]::Split($value,'(?i)('+[regex]::Escape($Term)+')') } else { $value }
+        foreach ($part in $parts) {
+            if (!$part) { continue }
+            $run=[Windows.Documents.Run]::new($part)
+            if ($kind -eq 'bold') { $run.FontWeight='Bold'; $run.Foreground='#193653' }
+            if ($kind -eq 'code') { $run.Foreground='#2356A3'; $run.Background='#F0F5FC' }
+            if ($Term -and $part -eq $Term) { $run.Background='#FFE69C' }
+            if ($url) {
+                $link=[Windows.Documents.Hyperlink]::new($run)
+                $link.NavigateUri=[uri]$url
+                $link.ToolTip=$url
+                $link.Add_Click({
+                    param($sender,$e)
+                    try { Start-Process -FilePath $sender.NavigateUri.AbsoluteUri }
+                    catch { Show-Failure '无法打开参考链接。' }
+                    $e.Handled=$true
+                })
+                $block.Inlines.Add($link)
+            } else { $block.Inlines.Add($run) }
+        }
+    }
+    [void]$ui.HelpBody.Children.Add($block)
+}
+function Update-Guide {
+    if (!$state.Guide) { return }
+    $term=$ui.HelpSearch.Text.Trim()
+    $ui.HelpBody.Children.Clear()
+    $ui.ClearHelp.IsEnabled=($ui.HelpSearch.Text.Length -gt 0)
+    foreach ($b in $ui.HelpTopics.Children) {
+        $active=(!$term -and $b.Content -eq $state.Topic)
+        $b.Background=if ($active) { '#E0ECFF' } else { 'Transparent' }
+        $b.Foreground=if ($active) { '#164FAF' } else { '#526983' }
+        $title=$b.Content
+        if (!$active -and !$term) { continue }
+        $include=$active -or $title.IndexOf($term,[StringComparison]::OrdinalIgnoreCase) -ge 0
+        $lines=@($state.Guide[$title] | Where-Object {
+            $include -or ($_ -replace '\[([^\]]+)\]\([^)]+\)','$1' -replace '\*\*|`','').IndexOf($term,[StringComparison]::OrdinalIgnoreCase) -ge 0
+        })
+        if (!$lines.Count) { continue }
+        Add-HelpText $title $term -Heading
+        foreach ($s in $lines) { Add-HelpText $s $term }
+    }
+    if (!$ui.HelpBody.Children.Count) {
+        Add-HelpText '没有找到相关说明' '' -Heading
+        Add-HelpText '试试用“评论”“机器人”或“文件夹”等关键词搜索。' ''
+    }
+    $ui.HelpScroll.ScrollToHome()
+}
 function Set-Page([string]$Page) {
-    if ($state.Busy -and $Page -notin @($state.Source,'Queue')) { return }
+    if ($state.Busy -and $Page -notin @($state.Source,'Queue','Help')) { return }
+    $previous=$state.Page
     $state.Page=$Page
     $ui.Heading.Text=$pages[$Page][0]; $ui.Subheading.Text=$pages[$Page][1]
     foreach ($key in $pages.Keys) {
@@ -247,6 +367,14 @@ function Set-Page([string]$Page) {
     Set-Visible $ui.WorkPage ($Page -in 'Links','Peer','Thread')
     Set-Visible $ui.QueuePage ($Page -eq 'Queue')
     Set-Visible $ui.SettingsPage ($Page -eq 'Settings')
+    Set-Visible $ui.HelpPage ($Page -eq 'Help')
+    if ($Page -eq 'Help') {
+        if ($previous -ne 'Help') { $state.HelpFrom=$previous }
+        if (!$state.Busy) { Set-Notice '离线使用说明' '点击章节切换内容，返回下载后保留原来的勾选。' }
+        if (!$state.Guide) { Initialize-Guide }
+        Update-Actions
+        return
+    }
     if ($Page -in 'Links','Peer','Thread' -and $Page -ne $state.Source) {
         $state.Editing=$true
         try {
@@ -273,7 +401,7 @@ function Set-Page([string]$Page) {
         if ($Page -eq 'Links') { Update-Links } else { Reset-Lookup }
     } elseif (!$state.Busy) {
         if ($Page -eq 'Settings') {
-            Show-Options $state.Options
+            if ($previous -ne 'Help' -or $state.HelpFrom -ne 'Settings') { Show-Options $state.Options }
             Set-Notice '偏好保存在本机' '修改后请点击保存设置。'
         } elseif ($Page -eq 'Queue') {
             Set-Notice '传输记录仅本次有效' '按 tdl 任务统计，已处理包含跳过的文件，不扫描下载目录。'
@@ -546,7 +674,7 @@ function Update-Task {
     if ($c.Job.Query) {
         if ($code -eq 0) {
             Show-Preview $c.Job.Query
-            if ($state.Page -eq 'Queue') { Set-Notice "查询结束，找到 $($state.Rows.Count) 个附件" '点击「返回下载」核对附件。' }
+            if ($state.Page -in 'Queue','Help') { Set-Notice "查询结束，找到 $($state.Rows.Count) 个附件" '点击「返回下载」核对附件。' }
         }
         else { Show-Failure "查询失败（$code），请检查 tdl 登录、聊天权限或代理。" }
         Set-Idle
@@ -606,12 +734,8 @@ $ui.ResetFolder.Add_Click({ $ui.FolderField.Text=$ui.Which.SelectedItem })
 $ui.CancelFolder.Add_Click({ Set-Visible $ui.NameDialog $false })
 $ui.Save.Add_Click({ Save-Options })
 $ui.Defaults.Add_Click({ Show-Options @{Proxy='http://127.0.0.1:7890';Threads=16;Limit=4;Count=30} })
-$ui.HelpButton.Add_Click({
-    try {
-        $file=Join-Path $PSScriptRoot 'TG-使用与消息类型.md'
-        Start-Process -FilePath (Join-Path ([Environment]::SystemDirectory) 'notepad.exe') -ArgumentList ('"'+$file+'"') -WindowStyle Normal
-    } catch { Show-Failure $_.Exception.Message }
-})
+$ui.HelpSearch.Add_TextChanged({ Update-Guide })
+$ui.ClearHelp.Add_Click({ $ui.HelpSearch.Clear(); [void]$ui.HelpSearch.Focus() })
 $ui.Filter.Add_TextChanged({ Update-Filter })
 $ui.Links.Add_TextChanged({ Update-Links })
 $ui.Album.Add_Click({ Update-Links })
@@ -641,6 +765,13 @@ $form.Add_PreviewKeyDown({
     if ($ui.NameDialog.IsVisible) {
         if ($e.Key -eq 'Escape') { Set-Visible $ui.NameDialog $false; $e.Handled=$true }
         elseif ($e.Key -eq 'Return' -and !$ui.Which.IsDropDownOpen) { Save-FolderEditor; $e.Handled=$true }
+        return
+    }
+    if ($e.Key -eq 'F1') { Set-Page 'Help'; $e.Handled=$true; return }
+    if ($state.Page -eq 'Help') {
+        if ($e.Key -eq 'F' -and [Windows.Input.Keyboard]::Modifiers -eq 'Control') {
+            [void]$ui.HelpSearch.Focus(); $ui.HelpSearch.SelectAll(); $e.Handled=$true
+        } elseif ($e.Key -eq 'Escape') { $ui.HelpSearch.Clear(); $e.Handled=$true }
         return
     }
     if ($state.Busy -or $state.Source -ne $state.Page) { return }
