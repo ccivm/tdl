@@ -29,6 +29,7 @@ $timer.Interval=[TimeSpan]::FromMilliseconds(140)
 $state=@{
     Page=''; Source=''; Drafts=@{}; LinkChoices=@{}; Busy=$false; Preview=$null; Current=$null; Temp=$null
     Queue=[Collections.Queue]::new(); History=[Collections.ArrayList]::new()
+    Basket=@(); Pending=@(); BatchUndo=@(); BatchEditing=$false; DownloadPage='Links'
     Rows=@(); Editing=$false; Names=@{}; Total=0; Done=0; Failed=0; Timer=$null
     Options=@{Proxy='http://127.0.0.1:7890';Threads=16;Limit=4;Count=30}
 }
@@ -36,6 +37,7 @@ $pages=@{
     Links=@('消息链接','支持公开和私有消息，粘贴后在本地识别来源与保存目录。')
     Peer=@('机器人与私聊','没有消息链接时，通过聊天用户名、数字 ID 或收藏夹查找附件。')
     Thread=@('评论与话题','从一条帖子或话题链接中选择需要的回复附件。')
+    Batch=@('批量下载','收集链接和已选附件，核对后统一下载。清单仅保留在本次窗口中。')
     Queue=@('传输任务','仅显示本次窗口内的任务。重试需要手动点击，不会再次查询聊天。')
     Settings=@('偏好设置','保存后用于接下来的任务。已下载的文件不受影响。')
     Help=@('使用说明','按章节阅读，或搜索全部说明。查看帮助不会查询 Telegram。')
@@ -75,7 +77,7 @@ function Set-Badge($Row,[string]$Value) {
     $Row.Pill.Background=$colors[0]
     $Row.Badge.Foreground=$colors[1]
 }
-function New-DisplayRow($Record,[string]$Name,[string]$Note,[string]$Key,[bool]$Checked=$false,[switch]$Job) {
+function New-DisplayRow($Record,[string]$Name,[string]$Note,[string]$Key,[bool]$Checked=$false,[switch]$Job,[switch]$Pending) {
     $root=$form.Resources['Row'].LoadContent()
     $r=@{Root=$root;Data=$Record;Key=$Key}
     foreach ($n in 'Main','Detail','Tick','Badge','Pill','Folder') { $r[$n]=$root.FindName($n) }
@@ -90,19 +92,30 @@ function New-DisplayRow($Record,[string]$Name,[string]$Note,[string]$Key,[bool]$
         [void]$ui.Jobs.Children.Add($root)
     } else {
         $r.Tick.IsChecked=$Checked
-        $r.Tick.Add_Click({ $state.Outcome=$false; Update-Actions })
+        $r.Tick.Tag=$Pending.IsPresent
+        $r.Tick.Add_Click({ param($sender,$e) Update-RowChoice $sender })
         $root.Tag=$r.Tick
         $root.Cursor='Hand'
         $root.Add_MouseLeftButtonUp({
             param($sender,$e)
-            if (!$state.Busy -and !$e.Handled) { $sender.Tag.IsChecked=!$sender.Tag.IsChecked; $state.Outcome=$false; Update-Actions }
+            if (!$state.Busy -and !$e.Handled) { $sender.Tag.IsChecked=!$sender.Tag.IsChecked; Update-RowChoice $sender.Tag }
         })
         $root.Add_MouseEnter({param($sender,$e) $sender.Background='#F5F9FF'})
         $root.Add_MouseLeave({param($sender,$e) $sender.Background='White'})
-        Set-Badge $r '待选择'
-        [void]$ui.Rows.Children.Add($root)
+        if ($Pending) {
+            $scope=if (!$Record.Url) { '附件' } elseif ($Record.Album) { '含相册' } else { '单条' }
+            Set-Badge $r $scope
+            [void]$ui.PendingRows.Children.Add($root)
+        } else {
+            Set-Badge $r '待选择'
+            [void]$ui.Rows.Children.Add($root)
+        }
     }
     return $r
+}
+function Update-RowChoice($Tick) {
+    if ($Tick.Tag) { Update-BatchSummary }
+    else { $state.Outcome=$false; Update-Actions }
 }
 function Get-VisibleRows {
     foreach ($r in $state.Rows) { if ($r.Root.Visibility -eq 'Visible') { $r } }
@@ -127,21 +140,26 @@ function Update-Actions {
     $ui.RowCount.Text=if ($visible -eq $state.Rows.Count) { "$visible" } else { "$visible / $($state.Rows.Count)" }
     $ui.GoText.Text=if ($selected) { "下载勾选项  ($selected)" } else { '下载勾选项' }
     $ui.Go.IsEnabled=$idle -and ($selected -gt 0)
-    $ui.Folders.IsEnabled=$idle -and ($state.Rows.Count -gt 0)
-    $ui.WorkPage.IsEnabled=$ui.SettingsPage.IsEnabled=$idle
-    foreach ($n in 'NavLinks','NavPeer','NavThread','NavSettings') {
+    $ui.AddBatch.IsEnabled=$ui.Go.IsEnabled
+    $batch=$state.Page -eq 'Batch'
+    $ui.Folders.IsEnabled=$idle -and $(if ($batch) { $state.Basket.Count -gt 0 } else { $state.Rows.Count -gt 0 })
+    $ui.WorkPage.IsEnabled=$ui.SettingsPage.IsEnabled=$ui.BatchPage.IsEnabled=$idle
+    foreach ($n in 'NavLinks','NavPeer','NavThread','NavSettings','NavBatch') {
         $ui[$n].IsEnabled=$idle -or ($n -eq ('Nav'+$state.Source))
     }
     foreach ($n in 'SelectAll','SelectNone','Invert','Video') { $ui[$n].IsEnabled=$idle -and ($visible -gt 0) }
     $ui.Filter.IsEnabled=($state.Rows.Count -gt 0)
     $ui.Retry.IsEnabled=$idle -and (@($state.History | Where-Object { $_.Status -eq '失败' }).Count -gt 0)
     $ui.ClearJobs.IsEnabled=$idle -and $state.History.Count -gt 0
-    Set-Visible $ui.Folders $work
+    $ui.ResumeStopped.IsEnabled=$idle -and (@($state.History | Where-Object { $_.Status -eq '已停止' }).Count -gt 0)
+    Set-Visible $ui.Folders ($work -or $batch)
+    Set-Visible $ui.AddBatch ($idle -and $work)
+    Set-Visible $ui.RunBatch ($idle -and $batch)
     Set-Visible $ui.Stop $state.Busy
     Set-Visible $ui.Progress $state.Busy
     Set-Visible $ui.Go ($idle -and $work)
     Set-Visible $ui.Info $idle
-    Set-Visible $ui.GoBack ($idle -and !$work)
+    Set-Visible $ui.GoBack ($idle -and !$work -and !$batch)
     Set-Visible $ui.Empty ($visible -eq 0)
     Set-Visible $ui.Video ($state.Source -ne 'Links')
     if ($idle -and $work -and $state.Rows.Count -and !$state.Outcome) {
@@ -358,6 +376,11 @@ function Set-Page([string]$Page) {
     if ($state.Busy -and $Page -notin @($state.Source,'Queue','Help')) { return }
     $previous=$state.Page
     $state.Page=$Page
+    if ($Page -in 'Links','Peer','Thread','Batch') { $state.DownloadPage=$Page }
+    if ($previous -eq 'Batch' -and $Page -ne 'Batch') {
+        $state.Pending=@()
+        $ui.PendingRows.Children.Clear()
+    }
     $ui.Heading.Text=$pages[$Page][0]; $ui.Subheading.Text=$pages[$Page][1]
     foreach ($key in $pages.Keys) {
         $btn=$ui['Nav'+$key]
@@ -368,6 +391,11 @@ function Set-Page([string]$Page) {
     Set-Visible $ui.QueuePage ($Page -eq 'Queue')
     Set-Visible $ui.SettingsPage ($Page -eq 'Settings')
     Set-Visible $ui.HelpPage ($Page -eq 'Help')
+    Set-Visible $ui.BatchPage ($Page -eq 'Batch')
+    if ($Page -eq 'Batch') {
+        Show-BatchRows
+        return
+    }
     if ($Page -eq 'Help') {
         if ($previous -ne 'Help') { $state.HelpFrom=$previous }
         if (!$state.Busy) { Set-Notice '离线使用说明' '点击章节切换内容，返回下载后保留原来的勾选。' }
@@ -449,9 +477,10 @@ function Save-Options {
     } catch { Show-Failure $_.Exception.Message }
 }
 function Open-FolderEditor {
-    if ($state.Busy -or !$state.Rows.Count) { return }
+    $rows=if ($state.Page -eq 'Batch') { $state.Pending } else { $state.Rows }
+    if ($state.Busy -or !$rows) { return }
     $ui.Which.Items.Clear()
-    foreach ($key in @($state.Rows | ForEach-Object { $_.Key } | Select-Object -Unique)) { [void]$ui.Which.Items.Add($key) }
+    foreach ($key in @($rows | ForEach-Object { $_.Key } | Select-Object -Unique)) { [void]$ui.Which.Items.Add($key) }
     $ui.Which.SelectedIndex=0
     $ui.FolderHint.Text='同名来源会合并保存。更名只影响今后的下载，不移动原有文件。'
     $ui.FolderHint.Foreground='#637389'
@@ -469,8 +498,135 @@ function Save-FolderEditor {
         }
         Set-Visible $ui.NameDialog $false
         Update-Filter
+        if ($state.Page -eq 'Batch') { Show-BatchRows }
         Set-Notice '归档设置已保存' "$key  →  downloads\$(Get-TgFolderName $key $state.Names)" '#08785D'
     } catch { $ui.FolderHint.Foreground='#B3342F'; $ui.FolderHint.Text=$_.Exception.Message }
+}
+function Update-BatchSummary {
+    if ($state.BatchEditing -or $state.Page -ne 'Batch') { return }
+    $shown=0; $selected=0; $hidden=0
+    $sources=@{}
+    foreach ($row in $state.Pending) {
+        $row.Data.Checked=[bool]$row.Tick.IsChecked
+        if ($row.Root.Visibility -eq 'Visible') {
+            $shown++
+            if ($row.Data.Checked) { $selected++; $sources[$row.Key]=$true }
+        } elseif ($row.Data.Checked) { $hidden++ }
+    }
+    $n=$state.Basket.Count
+    $ui.BatchCapacity.Text="$n / $TgBatchLimit 项"
+    $ui.BatchTitle.Text="待下载  ·  $shown 项"
+    $ui.BatchCount.Text=if ($n) { "$n" } else { '' }
+    $ui.BatchAll.IsEnabled=$ui.BatchNone.IsEnabled=$ui.BatchInvert.IsEnabled=$shown -gt 0
+    $ui.BatchRemove.IsEnabled=$selected -gt 0
+    Set-Visible $ui.BatchUndo ($state.BatchUndo.Count -gt 0)
+    $draft=$ui.BatchInput.Text.Trim().Length -gt 0
+    $ui.RunBatch.Content="批量下载  ($selected)"
+    $ui.RunBatch.IsEnabled=($selected -gt 0 -and !$draft -and !$state.Busy)
+    $ui.BatchImport.IsEnabled=$draft
+    Set-Visible $ui.BatchEmpty ($shown -eq 0)
+    $ui.BatchEmptyTitle.Text=if ($n) { '没有匹配的项目' } else { '从多个来源收集到这里' }
+    $ui.BatchEmptyHint.Text=if ($n) { '清空筛选即可查看整个清单' } else { '在上方粘贴链接，或在来源页点击「加入批量」' }
+    if ($draft) { Set-Notice '输入框中的链接尚未加入' '请先点击「加入清单」，或清空输入框。'; return }
+    $note=if ($hidden) { "已隐藏 $hidden 个勾选项，本次只处理当前显示的勾选项。" }
+          else { '已提交的项目移到传输任务，未选项保留在这里。' }
+    Set-Notice "已选 $selected 项  ·  $($sources.Count) 个来源" $note
+}
+function Filter-Batch {
+    if ($state.BatchEditing -or $state.Page -ne 'Batch') { return }
+    $text=$ui.BatchFilter.Text.Trim()
+    foreach ($row in $state.Pending) {
+        $all=$row.Main.Text+' '+$row.Detail.Text+' '+$row.Folder.Text
+        Set-Visible $row.Root ($all.IndexOf($text,[StringComparison]::OrdinalIgnoreCase) -ge 0)
+    }
+    $ui.BatchScroll.ScrollToHome()
+    Update-BatchSummary
+}
+function Show-BatchRows {
+    $state.BatchEditing=$true
+    try {
+        $ui.PendingRows.Children.Clear()
+        $state.Pending=@(foreach ($item in $state.Basket) {
+            $note=if ($item.Url) { $item.Key } else { "$($item.Key)   ·   消息 $($item.Id)" }
+            New-DisplayRow $item $item.Label $note $item.Key $item.Checked -Pending
+        })
+    } finally { $state.BatchEditing=$false }
+    Filter-Batch
+    Update-Actions
+}
+function Add-ToBatch {
+    if ($state.Busy) { return }
+    try {
+        if ($state.Page -eq 'Batch') {
+            $incoming=@(Get-TgBatchLinks $ui.BatchInput.Text $ui.BatchAlbum.IsChecked)
+        } elseif ($state.Page -eq $state.Source) {
+            $incoming=@(foreach ($row in @(Get-CheckedRows)) {
+                if ($state.Source -eq 'Links') { New-TgBatchLink $row.Data }
+                else { New-TgBatchMedia $state.Preview $row.Data }
+            })
+        } else { return }
+        if (!$incoming.Count) { return }
+        $result=Merge-TgBatch $state.Basket $incoming
+        $state.Basket=$result.Items
+        if ($result.Added -or $result.Narrowed) { $state.BatchUndo=@() }
+        $ui.BatchCount.Text=[string]$state.Basket.Count
+        $ui.BatchFilter.Clear()
+        if ($state.Page -eq 'Batch') {
+            $ui.BatchInput.Clear()
+            $ui.BatchAlbum.IsChecked=$false
+            Show-BatchRows
+        }
+        $note=if ($result.Narrowed) { "$($result.Narrowed) 项范围冲突，已保留单条下载。" }
+              elseif ($state.Page -eq 'Batch') { '可继续添加，或核对下方的勾选项和保存文件夹后下载。' }
+              else { '打开左侧「批量下载」核对后再开始。' }
+        Set-Notice "新增 $($result.Added) 项，重复 $($result.Repeated) 项  ·  清单共 $($state.Basket.Count) 项" $note '#08785D'
+    } catch { Set-Notice $_.Exception.Message '已保留原清单，请检查后重试。' '#B33B36' }
+}
+function Set-BatchChoice([string]$Action) {
+    if ($state.Busy -or $state.Page -ne 'Batch') { return }
+    foreach ($row in $state.Pending) {
+        if ($row.Root.Visibility -ne 'Visible') { continue }
+        $row.Tick.IsChecked=switch ($Action) {
+            'BatchAll' { $true }
+            'BatchInvert' { !$row.Tick.IsChecked }
+            'BatchNone' { $false }
+        }
+    }
+    Update-BatchSummary
+}
+function Undo-BatchRemoval {
+    if ($state.Busy -or $state.Page -ne 'Batch' -or !$state.BatchUndo.Count) { return }
+    $state.Basket=$state.BatchUndo
+    $state.BatchUndo=@()
+    Show-BatchRows
+}
+function Invoke-BatchSelection([switch]$Remove) {
+    if ($state.Busy -or $state.Page -ne 'Batch') { return }
+    if (!$Remove -and $ui.BatchInput.Text.Trim()) { Update-BatchSummary; return }
+    $selected=@(); $keep=@()
+    foreach ($row in $state.Pending) {
+        if ($row.Tick.IsChecked -and $row.Root.Visibility -eq 'Visible') { $selected+=$row.Data }
+        else { $keep+=$row.Data }
+    }
+    if (!$selected.Count) { return }
+    if ($Remove) {
+        $state.BatchUndo=$state.Basket
+        $state.Basket=$keep
+        Show-BatchRows
+        Set-Notice "已移除 $($selected.Count) 项" '仅修改本次待下载清单，没有删除任何文件。'
+        return
+    }
+    try {
+        $packets=@(Get-TgBatchPackets $selected)
+        foreach ($packet in $packets) { Add-DownloadJob -Packet $packet }
+        $state.Basket=$keep
+        $state.BatchUndo=@()
+        $ui.BatchCount.Text=if ($keep.Count) { [string]$keep.Count } else { '' }
+        Set-Page 'Queue'
+        $ui.BatchFilter.Clear()
+        Add-LogLine "批量提交 $($selected.Count) 项，共 $($packets.Count) 个传输任务"
+        Start-Batch
+    } catch { Stop-Current $_.Exception.Message -ErrorStop }
 }
 function Update-Stats {
     $n=$state.History.Count
@@ -478,24 +634,30 @@ function Update-Stats {
     $done=@($state.History | Where-Object { $_.Status -eq '已处理' }).Count
     $ui.Stats.Text="本次 $n 项   ·   已处理 $done   ·   失败 $bad"
     $ui.Retry.ToolTip="每次重试最早的 $TgMaxLinks 个失败任务，沿用原目录。"
+    $ui.ResumeStopped.ToolTip="每次重新提交最早的 $TgMaxLinks 个已停止任务，沿用原目录。"
     $ui.JobCount.Text=if ($n) {"$n"} else {''}
     Set-Visible $ui.NoJobs ($n -eq 0)
 }
-function Set-JobState($Job,[string]$Value) {
+function Set-JobState($Job,[string]$Value,[switch]$Defer) {
     if (!$Job -or $Job.Query) { return }
     $Job.Status=$Value
     Set-Badge $Job.View $Value
     foreach ($r in $state.Rows) {
         if ($r.TaskId -eq $Job.Id) { Set-Badge $r $Value }
     }
-    Update-Stats
+    if (!$Defer) { Update-Stats }
 }
-function Add-DownloadJob([array]$Rows) {
-    $r=$Rows[0]
+function Add-DownloadJob([array]$Rows,$Packet) {
+    $r=if ($Packet) { $Packet } else { $Rows[0] }
     $folder=Get-TgFolderName $r.Key $state.Names
     $dest=[IO.Path]::Combine($PSScriptRoot,'downloads',$folder)
     $task=@{Id=[guid]::NewGuid();Key=$r.Key;Folder=$folder;Dest=$dest;Status='排队中';Attempts=0;Album=$false}
-    if ($state.Source -eq 'Links') {
+    if ($Packet) {
+        $task.Label=$Packet.Label
+        $task.Link=$Packet.Link
+        $task.Album=[bool]$Packet.Album
+        $task.Selection=$Packet.Selection
+    } elseif ($state.Source -eq 'Links') {
         $task.Link=$r.Data.Url
         $task.Album=[bool]$r.Data.Album
         $task.Label=$task.Link
@@ -509,7 +671,7 @@ function Add-DownloadJob([array]$Rows) {
     $task.View=New-DisplayRow $null $task.Label $r.Key $r.Key -Job
     [void]$state.History.Add($task)
     $state.Queue.Enqueue($task)
-    Set-JobState $task '排队中'
+    Set-JobState $task '排队中' -Defer
 }
 function New-TempList {
     $state.Temp=[IO.Path]::Combine([IO.Path]::GetTempPath(),'tg-picker-'+[guid]::NewGuid().ToString('N')+'.json')
@@ -542,7 +704,8 @@ function Stop-Current([string]$Reason,[switch]$ErrorStop) {
     }
     $value=if ($ErrorStop) { '失败' } else { '已停止' }
     Set-JobState $job $value
-    while ($state.Queue.Count) { Set-JobState ($state.Queue.Dequeue()) '已停止' }
+    while ($state.Queue.Count) { Set-JobState ($state.Queue.Dequeue()) '已停止' -Defer }
+    Update-Stats
     $state.Outcome=$true
     Set-Idle
     Show-Failure $Reason
@@ -630,13 +793,13 @@ function Start-Download {
         Start-Batch
     } catch { Stop-Current $_.Exception.Message -ErrorStop }
 }
-function Retry-Downloads {
+function Retry-Downloads([string]$Status='失败') {
     if ($state.Busy) { return }
     try {
         foreach ($task in $state.History) {
-            if ($task.Status -eq '失败') {
+            if ($task.Status -eq $Status) {
                 $state.Queue.Enqueue($task)
-                Set-JobState $task '排队中'
+                Set-JobState $task '排队中' -Defer
                 if ($state.Queue.Count -ge $TgMaxLinks) { break }
             }
         }
@@ -716,15 +879,20 @@ function Request-Paste {
     try {
         $s=[Windows.Clipboard]::GetText().Trim()
         if (!$s) { return }
-        if ($state.Source -eq 'Links') {
+        if ($state.Page -eq 'Batch') {
+            $text=($ui.BatchInput.Text.Trim()+[Environment]::NewLine+$s).Trim()
+            if ($text.Length -gt $ui.BatchInput.MaxLength) { throw '链接过长，请分次粘贴。' }
+            $ui.BatchInput.Text=$text
+            $ui.BatchInput.ScrollToEnd()
+        } elseif ($state.Source -eq 'Links') {
             $ui.Links.Text=($ui.Links.Text.Trim()+[Environment]::NewLine+$s).Trim()
             $ui.Links.ScrollToEnd()
         } else { $ui.Target.Text=$s }
-    } catch { Show-Failure '剪贴板暂不可用。' }
+    } catch { Set-Notice '无法追加剪贴板内容。' $_.Exception.Message '#B33B36' }
 }
 foreach ($key in $pages.Keys) { $ui['Nav'+$key].Add_Click({param($sender,$e) Set-Page $sender.Name.Substring(3) }) }
 foreach ($n in 'SelectAll','SelectNone','Invert','Video') { $ui[$n].Add_Click({param($sender,$e) Set-Selection $sender.Name}) }
-$ui.GoBack.Add_Click({ Set-Page $state.Source })
+$ui.GoBack.Add_Click({ Set-Page $state.DownloadPage })
 $ui.Folders.Add_Click({ Open-FolderEditor })
 $ui.Which.Add_SelectionChanged({
     if ($ui.Which.SelectedIndex -ge 0) { $ui.FolderField.Text=Get-TgFolderName $ui.Which.SelectedItem $state.Names }
@@ -747,6 +915,16 @@ foreach ($n in 'Target','Count','Until') { $ui[$n].Add_TextChanged({ Reset-Looku
 $ui.WithContent.Add_Click({ Reset-Lookup })
 $ui.Search.Add_Click({ Start-Preview })
 $ui.Go.Add_Click({ Start-Download })
+$ui.AddBatch.Add_Click({ Add-ToBatch })
+$ui.BatchPaste.Add_Click({ Request-Paste })
+$ui.BatchImport.Add_Click({ Add-ToBatch })
+$ui.BatchInput.Add_TextChanged({ Update-BatchSummary })
+$ui.BatchFilter.Add_TextChanged({ Filter-Batch })
+foreach ($n in 'BatchAll','BatchInvert','BatchNone') { $ui[$n].Add_Click({param($sender,$e) Set-BatchChoice $sender.Name}) }
+$ui.BatchRemove.Add_Click({ Invoke-BatchSelection -Remove })
+$ui.BatchUndo.Add_Click({ Undo-BatchRemoval })
+$ui.RunBatch.Add_Click({ Invoke-BatchSelection })
+$ui.ResumeStopped.Add_Click({ Retry-Downloads '已停止' })
 $ui.Stop.Add_Click({ Stop-Current '已停止当前操作并取消其余任务。中断下载可能留下部分文件。' })
 $ui.Retry.Add_Click({ Retry-Downloads })
 $ui.ClearLog.Add_Click({ $ui.Log.Clear() })
@@ -768,6 +946,12 @@ $form.Add_PreviewKeyDown({
         return
     }
     if ($e.Key -eq 'F1') { Set-Page 'Help'; $e.Handled=$true; return }
+    if ($state.Page -eq 'Batch') {
+        if ($e.Key -eq 'F' -and [Windows.Input.Keyboard]::Modifiers -eq 'Control') {
+            [void]$ui.BatchFilter.Focus(); $ui.BatchFilter.SelectAll(); $e.Handled=$true
+        } elseif ($e.Key -eq 'Escape') { $ui.BatchFilter.Clear(); $e.Handled=$true }
+        return
+    }
     if ($state.Page -eq 'Help') {
         if ($e.Key -eq 'F' -and [Windows.Input.Keyboard]::Modifiers -eq 'Control') {
             [void]$ui.HelpSearch.Focus(); $ui.HelpSearch.SelectAll(); $e.Handled=$true
@@ -788,6 +972,9 @@ $timer.Add_Tick({ try { Update-Task } catch { Stop-Current $_.Exception.Message 
 $form.Add_Closing({
     param($sender,$e)
     if ($state.Busy) { $e.Cancel=$true; $ui.Status.Text='任务还在运行，请先停止或等待结束。' }
+    elseif ($state.Basket.Count -or $ui.BatchInput.Text.Trim()) {
+        $e.Cancel=[Windows.MessageBox]::Show($form,'批量清单或输入框中还有未提交的内容，关闭后不会保留。确定退出吗？','批量下载','YesNo','Question','No') -ne 'Yes'
+    }
 })
 function Show-Downloader {
     $lock=[Threading.Mutex]::new($false,'Local\TdlDesktopPicker')

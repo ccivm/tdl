@@ -1,6 +1,8 @@
 ﻿# Compatible with Windows PowerShell 5.1. No filesystem or network activity on import.
 $TgMaxCount = 100
 $TgMaxLinks = 30
+$TgBatchLimit = 300
+$TgBatchChunk = 20
 $TgQuerySeconds = 30
 $TgVideoPattern = '\.(mp4|m4v|mov|mkv|avi|webm|flv|ts|m2ts|mts|mpeg|mpg|wmv|3gp|3g2|ogv|vob|rmvb|asf|mxf|f4v|hevc|h264|h265)$'
 
@@ -138,7 +140,7 @@ function ConvertFrom-TgLink([string]$Value, [switch]$PeerOnly) {
 function Get-TgDirectPlan([string]$Value,[bool]$Album) {
     $seen=@{}
     $items=@($Value.Trim() -split '[\s，,；;。]+' | Where-Object { $_ })
-    if (!$items.Count -or $items.Count -gt $TgMaxLinks) { throw "请粘贴 1 至 $TgMaxLinks 条消息链接，用空格或换行分隔。" }
+    if (!$items.Count -or $items.Count -gt $TgMaxLinks) { throw "此处接受 1 至 $TgMaxLinks 条链接，更多链接请到「批量下载」粘贴。" }
     foreach ($s in $items) {
         $item=ConvertFrom-TgLink $s
         if ($item.Private -and $item.Comment) {
@@ -152,6 +154,78 @@ function Get-TgDirectPlan([string]$Value,[bool]$Album) {
         $seen[$item.Link]=[pscustomobject]@{Url=$item.Link;Album=$group;SourceKey=(Get-TgSourceKey $item.Peer 'link')}
         $seen[$item.Link]
     }
+}
+
+# A pending item never contains a UI control, caption, bot start token or raw message.
+function New-TgBatchLink($Entry) {
+    return [pscustomobject]@{
+        Token='url|'+$Entry.Url; Key=$Entry.SourceKey; Label=$Entry.Url
+        Url=$Entry.Url; Album=[bool]$Entry.Album; Checked=$true
+    }
+}
+
+function New-TgBatchMedia($Preview,$Media) {
+    $id=Get-TgId $Media.Id
+    return [pscustomobject]@{
+        Token="msg|$($Preview.PeerId)|$id"; Key=$Preview.SourceKey; Label=[string]$Media.Name
+        PeerId=[long]$Preview.PeerId; Id=$id; Checked=$true
+    }
+}
+
+function Get-TgBatchLinks([string]$Text,[bool]$Album) {
+    $parts=@($Text.Trim() -split '[\s，,；;。]+' | Where-Object { $_ })
+    if (!$parts.Count -or $parts.Count -gt $TgBatchLimit) { throw "每次可导入 1 至 $TgBatchLimit 条链接。" }
+    $index=0
+    foreach ($part in $parts) {
+        $index++
+        try {
+            $entry=Get-TgDirectPlan $part $Album
+            New-TgBatchLink $entry
+        } catch { throw "第 $index 项无效，整批未加入。$($_.Exception.Message)" }
+    }
+}
+
+function Merge-TgBatch([array]$Existing,[array]$Incoming) {
+    $unique=[ordered]@{}
+    $narrowed=0
+    foreach ($item in @($Existing)+@($Incoming)) {
+        if ($unique.Contains($item.Token)) {
+            # If the scope conflicts, never expand an explicit single into an album.
+            if ($unique[$item.Token].Album -and !$item.Album) {
+                $unique[$item.Token].Album=$false
+                $narrowed++
+            }
+            continue
+        }
+        if ($unique.Count -ge $TgBatchLimit) { throw "清单最多 $TgBatchLimit 项，本次未加入。请先下载或移除部分项目。" }
+        # Copy before merging so an over-limit import cannot mutate the original.
+        $unique[$item.Token]=$item.PSObject.Copy()
+    }
+    $added=$unique.Count-$Existing.Count
+    [pscustomobject]@{Items=@($unique.Values); Added=$added; Repeated=$Incoming.Count-$added; Narrowed=$narrowed}
+}
+
+function Get-TgBatchPackets([array]$Items) {
+    # Never put two physical chats in one manifest, even when folder aliases match.
+    # Keep direct links separate so a deleted message cannot abort later links.
+    $groups=@{}
+    $packets=[Collections.ArrayList]::new()
+    foreach ($item in $Items) {
+        if ($item.Url) {
+            [void]$packets.Add([pscustomobject]@{Key=$item.Key; Link=$item.Url; Album=$item.Album; Label=$item.Url})
+            continue
+        }
+        $key="$($item.Key)|$($item.PeerId)"
+        if (!$groups.ContainsKey($key) -or $groups[$key].Selection.Media.Count -ge $TgBatchChunk) {
+            $packet=[pscustomobject]@{Key=$item.Key;Selection=@{PeerId=$item.PeerId;Media=@()};Label=''}
+            $groups[$key]=$packet
+            [void]$packets.Add($packet)
+        }
+        $p=$groups[$key]
+        $p.Selection.Media+=[pscustomobject]@{Id=$item.Id;Name=$item.Label}
+        $p.Label=if ($p.Selection.Media.Count -eq 1) { $item.Label } else { "$($item.Key) · $($p.Selection.Media.Count) 个附件" }
+    }
+    $packets
 }
 
 function New-TgQuery {

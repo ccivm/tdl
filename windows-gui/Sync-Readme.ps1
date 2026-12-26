@@ -11,7 +11,7 @@ $links=foreach ($section in [regex]::Matches($body,'(?m)^## (.+)$')) {
 $intro=@'
 # TG 下载助手 · Windows
 
-用中文桌面窗口管理 tdl 下载，支持批量链接、机器人私聊、收藏夹、评论和话题。可预览附件、按来源归档和手动重试失败任务。
+用中文桌面窗口管理 tdl 下载。可将消息链接、机器人私聊、收藏夹、评论和话题中的附件加入同一份批量清单，最多 300 项。支持按来源归档，失败或停止后可手动重新提交。
 
 **使用说明**　可在本页直接阅读。助手中按 **F1** 打开离线版，按 **Ctrl + F** 搜索。
 
@@ -24,6 +24,7 @@ $tail=@'
 
 ```powershell
 powershell.exe -NoProfile -File .\TG.Tests.ps1
+powershell.exe -NoProfile -STA -File .\TG.Batch.Tests.ps1
 powershell.exe -NoProfile -STA -File .\TG.Help.Tests.ps1
 ```
 
