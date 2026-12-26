@@ -80,3 +80,72 @@ func TestExportHistoryInitialOffset(t *testing.T) {
 		})
 	}
 }
+
+func TestBoundedPreviewUsesOnlyOneHistoryPage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit int
+		page  tg.MessageClassArray
+		ids   []int
+	}{
+		{"short", 30, tg.MessageClassArray{&tg.Message{ID: 18}}, []int{18}},
+		{"empty", 1, nil, nil},
+		{"full", 2, tg.MessageClassArray{&tg.Message{ID: 1}, &tg.Message{ID: 2}}, []int{2, 1}},
+		{"excess", 2, tg.MessageClassArray{
+			&tg.Message{ID: 7}, &tg.MessageEmpty{ID: 9}, &tg.Message{ID: 8},
+		}, []int{8}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			q := messages.QueryFunc(func(_ context.Context, req messages.Request) (tg.MessagesMessagesClass, error) {
+				calls++
+				require.Equal(t, 1, calls)
+				require.Equal(t, messages.Request{OffsetDate: 201, Limit: tc.limit}, req)
+				return &tg.MessagesMessagesSlice{Messages: tc.page}, nil
+			})
+			opts := ExportOptions{Type: ExportTypeTime, Input: []int{100, 200}, ScanLimit: tc.limit}
+			var ids []int
+			for m, err := range exportHistory(t.Context(), q, opts) {
+				require.NoError(t, err)
+				ids = append(ids, m.GetID())
+			}
+			require.Equal(t, 1, calls)
+			require.Equal(t, tc.ids, ids)
+		})
+	}
+}
+
+func TestInvalidPreviewLimitNeverQueries(t *testing.T) {
+	q := messages.QueryFunc(func(context.Context, messages.Request) (tg.MessagesMessagesClass, error) {
+		t.Fatal("a bad limit must fail before querying")
+		return nil, nil
+	})
+	for _, n := range []int{-1, 101} {
+		var got error
+		for _, err := range exportHistory(t.Context(), q, ExportOptions{Type: ExportTypeLast, ScanLimit: n}) {
+			got = err
+		}
+		require.Error(t, got)
+	}
+}
+
+func TestManualPreviewPageUsesExclusiveMessageID(t *testing.T) {
+	calls := 0
+	q := messages.QueryFunc(func(_ context.Context, req messages.Request) (tg.MessagesMessagesClass, error) {
+		calls++
+		require.Equal(t, messages.Request{Limit: 3, OffsetID: 8}, req)
+		return &tg.MessagesMessagesSlice{Messages: []tg.MessageClass{
+			&tg.Message{ID: 8, Date: 147},
+			&tg.Message{ID: 7, Date: 147},
+			&tg.Message{ID: 6, Date: 147},
+		}}, nil
+	})
+	opts := ExportOptions{Type: ExportTypeTime, Input: []int{100, 200}, ScanLimit: 3, BeforeID: 8}
+	var ids []int
+	for m, err := range exportHistory(t.Context(), q, opts) {
+		require.NoError(t, err)
+		ids = append(ids, m.GetID())
+	}
+	require.Equal(t, []int{7, 6}, ids)
+	require.Equal(t, 1, calls)
+}

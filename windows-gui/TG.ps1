@@ -22,6 +22,14 @@ foreach ($match in [regex]::Matches($markup,'\bName="(\w+)"')) {
 }
 $folderConfig=Join-Path $PSScriptRoot 'TG.folder-names.json'
 $settingsPath=Join-Path $PSScriptRoot 'TG.settings.json'
+$queryPath=Join-Path $PSScriptRoot 'TG.Query.exe'
+$periods=[ordered]@{last='最近 N 条';today='今天';yesterday='昨天';'3d'='近 3 天';'7d'='近 7 天';'30d'='近 30 天';custom='指定日期';id='截至消息 ID'}
+foreach ($label in $periods.Values) { [void]$ui.Period.Items.Add($label) }
+$ui.Period.SelectedIndex=0
+foreach ($picker in $ui.FromDay,$ui.ToDay) {
+    $picker.DisplayDateEnd=[datetime]::Today
+    $picker.SelectedDate=[datetime]::Today
+}
 $ui.Root.Text=[IO.Path]::Combine($PSScriptRoot,'downloads')
 $ui.Root.ToolTip=$ui.Root.Text
 $timer=[Windows.Threading.DispatcherTimer]::new()
@@ -35,7 +43,7 @@ $state=@{
 }
 $pages=@{
     Links=@('消息链接','支持公开和私有消息，粘贴后在本地识别来源与保存目录。')
-    Peer=@('机器人与私聊','没有消息链接时，通过聊天用户名、数字 ID 或收藏夹查找附件。')
+    Peer=@('聊天与机器人','指定群组、频道、私聊或收藏夹，按日期或最近条数获取附件。')
     Thread=@('评论与话题','从一条帖子或话题链接中选择需要的回复附件。')
     Batch=@('批量下载','收集链接和已选附件，核对后统一下载。清单仅保留在本次窗口中。')
     Queue=@('传输任务','仅显示本次窗口内的任务。重试需要手动点击，不会再次查询聊天。')
@@ -183,6 +191,7 @@ function Update-Filter {
 }
 function Reset-List {
     $state.Preview=$null
+    Set-Visible $ui.Earlier $false
     $state.Outcome=$false
     $state.Rows=@()
     $ui.Rows.Children.Clear()
@@ -190,19 +199,30 @@ function Reset-List {
     $ui.Scroll.ScrollToHome()
 }
 function Reset-Lookup {
-    if ($state.Editing -or $state.Source -eq 'Links') { return }
+    if ($state.Editing -or $state.Source -notin 'Peer','Thread') { return }
     Reset-List
     $one=$state.Source -eq 'Thread' -and $ui.Mode.SelectedIndex -eq 1
     $saved=$state.Source -eq 'Peer' -and $ui.Mode.SelectedIndex -eq 1
     $ui.Target.IsEnabled=$ui.Paste.IsEnabled=!$saved
-    $ui['Count'].IsEnabled=$ui.Until.IsEnabled=!$one
+    $period=@($periods.Keys)[$ui.Period.SelectedIndex]
+    Set-Visible $ui.Period (!$one)
+    Set-Visible $ui.CountBox (!$one)
+    Set-Visible $ui.Until (!$one -and $period -eq 'id')
+    Set-Visible $ui.Dates (!$one -and $period -eq 'custom')
+    Set-Visible $ui.PeriodHint ($one -or $period -notin 'id','custom')
+    $ui.PeriodHint.Text=if ($one) { '仅查询链接指定的那一条评论' }
+        elseif ($period -eq 'last') { '从最新一条消息向前查找' }
+        elseif ($period -notin 'id','custom') { (Get-TgDateWindow $period).Label+'  ·  本地时间' }
     $ui.EmptyTitle.Text='查询后在这里选择附件'
     $ui.EmptyHint.Text='仅查询指定的聊天，不会遍历群组或自动刷新'
-    $ui.LookupHint.Text=if ($one) { '按 comment 编号只取指定评论，忽略下方的数量和截止 ID。' }
-        elseif ($saved) { '仅查看你自己的收藏夹，上方聊天输入框不参与查询。' }
-        elseif ($state.Source -eq 'Peer') { '请先在 Telegram 收到视频。启动链接只提取用户名，不会向机器人发送消息。' }
-        else { '带 thread 的链接按话题查找，带 comment 的链接默认按原帖查找回复。' }
-    Set-Notice '等待手动查询' '普通文字也计入消息数量。填写截止 ID 后，仅查连续编号范围。'
+    $ui.LookupHint.Text=if ($one) { '只取指定评论，不查询其他回复。' }
+        elseif ($period -eq 'id') { '从该 ID 向前取连续编号，缺号不补。' }
+        elseif ($period -eq 'last') { '文字也计入上限，不会自动翻页找满视频。' }
+        else { '包含起止当天，从结束日期倒序取一页，最多 100 条。' }
+    $hint=if ($saved) { '仅获取自己的收藏夹，忽略上方聊天输入框。' }
+        elseif ($state.Source -eq 'Peer') { '只查询指定聊天，不向机器人发送消息。' }
+        else { '只查询指定的帖子评论或话题。' }
+    Set-Notice '点击「查询媒体」获取附件' $hint
     Update-Actions
 }
 function Save-LinkSelection {
@@ -220,7 +240,7 @@ function Update-Links {
     $ui.LinkCount.Text="最多 $TgMaxLinks 条"
     $ui.EmptyTitle.Text='等待添加消息'
     $ui.EmptyHint.Text='粘贴链接后，先核对保存位置，再开始下载'
-    Set-Notice '准备就绪' '没有消息链接？从左侧「机器人与私聊」查找附件。'
+    Set-Notice '准备就绪' '要按日期或最近条数获取视频？请打开「聊天与机器人」。'
     if ($ui.Links.Text.Trim()) {
         try {
             $plan=@(Get-TgDirectPlan $ui.Links.Text $ui.Album.IsChecked)
@@ -240,13 +260,25 @@ function Update-Links {
 }
 function Show-Preview($Query) {
     $p=Read-TgPreview $Query $state.Temp
+    if ($Query.Before -and !$p.Total) {
+        Set-Visible $ui.Earlier $false
+        $ui.LookupHint.Text='本次没有取到更早的消息，保留上一页。'
+        return
+    }
+    if ($Query.Before) { Reset-List }
     $state.Preview=$p
     foreach ($m in $p.Media) {
         $note=(@("ID $($m.Id)",$m.Date,$m.Note) | Where-Object { $_ }) -join '   ·   '
-        $state.Rows+=New-DisplayRow $m $m.Name $note $p.SourceKey
+        $check=$ui.AutoVideo.IsChecked -and $m.Name -match $TgVideoPattern
+        $state.Rows+=New-DisplayRow $m $m.Name $note $p.SourceKey $check
     }
     $ui.ListTitle.Text="附件清单"
-    $ui.LookupHint.Text="返回 $($p.Total) 条消息，找到 $($p.Media.Count) 个附件。可按文件名或消息 ID 筛选。"
+    $canPage=$Query.Bounded -and !$Query.Hi -and $p.Oldest -gt 1
+    Set-Visible $ui.Earlier $canPage
+    $tail=if ($canPage -and $p.Total -ge $Query.Count) { '已达上限，可能还有更早消息' }
+          elseif ($canPage) { '翻页前请先加入批量' }
+          else { '可按文件名或消息 ID 筛选' }
+    $ui.LookupHint.Text="第 $($Query.Page) 页 · $($p.Total) 条消息 · $($p.Media.Count) 个附件 · $tail"
     Add-LogLine "$($p.Label) · 返回 $($p.Total) 条消息，$($p.Media.Count) 个附件"
     if (!$p.Media.Count) {
         $ui.EmptyTitle.Text='本次范围内没有可识别的附件'
@@ -418,10 +450,12 @@ function Set-Page([string]$Page) {
                 $ui.Mode.Items.Clear()
                 $modes=if ($Page -eq 'Peer') { '指定聊天'; '我的收藏夹' } else { '评论或话题内的回复'; '仅链接中的这条评论'; '将链接作为话题入口' }
                 foreach ($label in $modes) { [void]$ui.Mode.Items.Add($label) }
-                $ui.Target.Tag=if ($Page -eq 'Peer') { '@用户名、机器人主页或 tdl 数字 ID' } else { '粘贴帖子、评论或话题链接' }
+                $ui.Target.Tag=if ($Page -eq 'Peer') { '群组、频道或机器人的 @用户名，或聊天数字 ID' } else { '粘贴帖子、评论或话题链接' }
                 $ui.Target.Text=[string]$state.Drafts[$Page].Text
                 $ui.Mode.SelectedIndex=[int]$state.Drafts[$Page].Mode
                 $ui.WithContent.IsChecked=$false
+                $ui.AutoVideo.IsChecked=$false
+                $ui.Period.SelectedIndex=0
                 $ui.Until.Clear()
                 $ui['Count'].Text=[string]$state.Options.Count
             }
@@ -718,6 +752,7 @@ function Start-Next {
     if ($job.Query) {
         New-TempList
         $params+=$job.Query.Args+@('-o',$state.Temp)
+        if ($job.Query.Before) { $params+=@('--before-id',"$($job.Query.Before)") }
     } else {
         $job.Attempts++
         $job.View.Detail.Text=(Get-Date -Format 'HH:mm:ss')+"   ·   $($job.Key)   ·   第 $($job.Attempts) 次"
@@ -736,7 +771,10 @@ function Start-Next {
     }
     $info=[Diagnostics.ProcessStartInfo]::new()
     $info.WorkingDirectory=$PSScriptRoot
-    $info.FileName=Join-Path $PSScriptRoot 'tdl.exe'
+    if ($job.Query.Bounded) {
+        if (![IO.File]::Exists($queryPath)) { throw '日期查询需要 TG.Query.exe，请先运行 Build-Query.ps1。' }
+        $info.FileName=$queryPath
+    } else { $info.FileName=Join-Path $PSScriptRoot 'tdl.exe' }
     $info.Arguments=($params | ForEach-Object {
         if ($_ -match '["\r\n]' -or $_.EndsWith('\')) { throw '无效的程序参数。' }
         '"'+$_+'"'
@@ -770,14 +808,28 @@ function Start-Batch {
     $ui.JobScroll.ScrollToEnd()
     Start-Next
 }
-function Start-Preview {
+function Start-Preview([switch]$Earlier) {
     if ($state.Busy -or $state.Page -notin 'Peer','Thread') { return }
     try {
+        if ($Earlier) {
+            $q=New-TgEarlierQuery $state.Preview
+            $state.Queue.Enqueue(@{Query=$q;Label="$($q.Label) · 第 $($q.Page) 页 · 最多 $($q.Count) 条"})
+            Start-Batch
+            return
+        }
         Reset-Lookup
         $mode=if ($state.Source -eq 'Peer') { @('peer','saved')[$ui.Mode.SelectedIndex] }
               else { @('replies','comment','topic')[$ui.Mode.SelectedIndex] }
         $amount=if ($mode -eq 'comment') { 1 } else { Get-OptionNumber $ui['Count'].Text $TgMaxCount '查询条数' }
-        $q=New-TgQuery $mode $ui.Target.Text $amount $ui.Until.Text $ui.WithContent.IsChecked
+        $period=if ($mode -eq 'comment') { 'last' } else { @($periods.Keys)[$ui.Period.SelectedIndex] }
+        $until=''
+        if ($period -eq 'id') {
+            $until=$ui.Until.Text.Trim()
+            if (!$until) { throw '请填写截止消息 ID。' }
+            $period='last'
+        }
+        $bounded=[IO.File]::Exists($queryPath)
+        $q=New-TgQuery $mode $ui.Target.Text $amount $until $ui.WithContent.IsChecked -Period $period -FromDay $ui.FromDay.SelectedDate -ToDay $ui.ToDay.SelectedDate -Bounded:$bounded
         $state.Queue.Enqueue(@{Query=$q;Label="$($q.Label) · 最多 $($q.Count) 条"})
         Start-Batch
     } catch { Stop-Current $_.Exception.Message -ErrorStop }
@@ -911,11 +963,27 @@ $ui.ClearLinks.Add_Click({ $ui.Links.Clear() })
 $ui.Paste.Add_Click({ Request-Paste })
 $ui.Append.Add_Click({ Request-Paste })
 $ui.Mode.Add_SelectionChanged({ Reset-Lookup })
+$ui.Period.Add_SelectionChanged({ Reset-Lookup })
+foreach ($picker in $ui.FromDay,$ui.ToDay) {
+    $picker.Add_CalendarOpened({ param($sender,$e) $sender.DisplayDateEnd=[datetime]::Today })
+    $picker.Add_SelectedDateChanged({ Reset-Lookup })
+}
+$ui.AutoVideo.Add_Click({
+    if ($state.Preview) {
+        if ($ui.AutoVideo.IsChecked) { Set-Selection 'Video' } else { Set-Selection 'SelectNone' }
+    }
+})
 foreach ($n in 'Target','Count','Until') { $ui[$n].Add_TextChanged({ Reset-Lookup }) }
 $ui.WithContent.Add_Click({ Reset-Lookup })
 $ui.Search.Add_Click({ Start-Preview })
+$ui.Earlier.Add_Click({ Start-Preview -Earlier })
 $ui.Go.Add_Click({ Start-Download })
 $ui.AddBatch.Add_Click({ Add-ToBatch })
+$ui.BatchFetch.Add_Click({
+    Set-Page Peer
+    if (!$state.Preview) { $ui.AutoVideo.IsChecked=$true }
+    if ($ui.Target.IsEnabled) { [void]$ui.Target.Focus() }
+})
 $ui.BatchPaste.Add_Click({ Request-Paste })
 $ui.BatchImport.Add_Click({ Add-ToBatch })
 $ui.BatchInput.Add_TextChanged({ Update-BatchSummary })

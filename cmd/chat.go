@@ -57,6 +57,12 @@ func NewChatExport() *cobra.Command {
 		Use:   "export",
 		Short: "export messages from (protected) chat for download",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if cmd.Flags().Changed("scan-limit") && (opts.ScanLimit < 1 || opts.ScanLimit > 100) {
+				return fmt.Errorf("scan limit must be between 1 and 100")
+			}
+			if cmd.Flags().Changed("before-id") && (opts.BeforeID < 1 || opts.BeforeID > math.MaxInt32 || opts.ScanLimit == 0 || opts.Type == chat.ExportTypeId) {
+				return fmt.Errorf("before-id requires a bounded time or last query and a positive message ID")
+			}
 			switch opts.Type {
 			case chat.ExportTypeTime, chat.ExportTypeId:
 				// set default value
@@ -106,6 +112,9 @@ func NewChatExport() *cobra.Command {
 	cmd.Flags().StringVarP(&opts.Filter, "filter", "f", "true", "filter messages by expression, defaults to match all messages. Specify '-' to see available fields")
 	cmd.Flags().StringVarP(&opts.Output, "output", "o", "tdl-export.json", "output JSON file path")
 	cmd.Flags().BoolVar(&opts.WithContent, "with-content", false, "export with message content")
+	cmd.Flags().BoolVar(&opts.WithDate, "with-date", false, "include timestamps without requiring message text")
+	cmd.Flags().IntVar(&opts.ScanLimit, "scan-limit", 0, "request one history page of 1 to 100 entries before filtering")
+	cmd.Flags().IntVar(&opts.BeforeID, "before-id", 0, "start a bounded time or last preview before this message ID")
 	cmd.Flags().BoolVar(&opts.Raw, "raw", false, "export raw message struct of Telegram MTProto API, useful for debugging")
 	cmd.Flags().BoolVar(&opts.All, "all", false, "export all messages including non-media messages, but still affected by filter and type flag")
 

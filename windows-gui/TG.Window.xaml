@@ -89,6 +89,23 @@
    </ControlTemplate></Setter.Value></Setter>
   </Style>
   <Style TargetType="ComboBoxItem"><Setter Property="Padding" Value="8,7"/></Style>
+  <Style TargetType="DatePicker">
+   <Setter Property="Language" Value="zh-CN"/><Setter Property="FontSize" Value="13"/>
+   <Setter Property="Width" Value="127"/><Setter Property="Height" Value="35"/>
+   <Setter Property="BorderBrush" Value="#D8E1EE"/><Setter Property="Background" Value="#F7F9FC"/>
+   <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="DatePicker">
+    <Border Background="{TemplateBinding Background}" CornerRadius="7" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1">
+     <Grid x:Name="PART_Root">
+      <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="32"/></Grid.ColumnDefinitions>
+      <DatePickerTextBox x:Name="PART_TextBox" Margin="5,0,0,0" VerticalContentAlignment="Center" BorderThickness="0" Background="Transparent" FontSize="13"/>
+      <Button x:Name="PART_Button" Grid.Column="1" Height="29" Width="29" Padding="0" Background="Transparent" ToolTip="选择日期" Focusable="False">
+       <Path Stroke="#426290" StrokeThickness="1.4" StrokeLineJoin="Round" Data="M1,3 H16 V16 H1 Z M1,7 H16 M5,1 V5 M12,1 V5 M4,10 H7 M9,10 H12 M4,13 H7"/>
+      </Button>
+      <Popup x:Name="PART_Popup" AllowsTransparency="True" Placement="Bottom" StaysOpen="False"/>
+     </Grid>
+    </Border>
+   </ControlTemplate></Setter.Value></Setter>
+  </Style>
   <DataTemplate x:Key="Row">
    <Border BorderBrush="#EDF1F7" BorderThickness="0,0,0,1" Background="White" Padding="16,0,12,0" Height="56">
     <Grid><Grid.ColumnDefinitions><ColumnDefinition Width="32"/><ColumnDefinition Width="*"/><ColumnDefinition Width="185"/><ColumnDefinition Width="95"/></Grid.ColumnDefinitions>
@@ -116,7 +133,7 @@
      </StackPanel>
      <TextBlock Text="下载来源" FontSize="12" Foreground="#91A6C5" Margin="16,0,0,10"/>
      <Button Name="NavLinks" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE71B;"/><TextBlock Text="消息链接"/></StackPanel></Button>
-     <Button Name="NavPeer" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8BD;"/><TextBlock Text="机器人与私聊"/></StackPanel></Button>
+     <Button Name="NavPeer" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8BD;"/><TextBlock Text="聊天与机器人"/></StackPanel></Button>
      <Button Name="NavThread" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8F2;"/><TextBlock Text="评论与话题"/></StackPanel></Button>
      <Border Height="1" Background="#2A3B57" Margin="12,15"/>
      <Button Name="NavBatch" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal"><TextBlock Style="{StaticResource Glyph}" Text="&#xE8FD;"/><TextBlock Text="批量下载"/><TextBlock Name="BatchCount" FontSize="12" Margin="9,0,0,0" Foreground="#A0D7FF"/></StackPanel></Button>
@@ -160,19 +177,34 @@
        </DockPanel>
       </Grid>
       <Grid Name="LookupForm" Visibility="Collapsed">
-       <Grid.RowDefinitions><RowDefinition Height="39"/><RowDefinition/><RowDefinition Height="38"/></Grid.RowDefinitions>
+       <Grid.RowDefinitions><RowDefinition Height="38"/><RowDefinition/><RowDefinition Height="23"/></Grid.RowDefinitions>
        <DockPanel>
         <ComboBox Name="Mode" Width="198" Margin="0,0,10,0"/>
         <Button DockPanel.Dock="Right" Name="Paste" Width="82" Content="粘贴" Margin="10,0,0,0"/>
         <TextBox Name="Target"/>
        </DockPanel>
-       <TextBlock Grid.Row="1" Name="LookupHint" Style="{StaticResource Sub}"/>
+       <DockPanel Grid.Row="1" Height="36">
+        <Button DockPanel.Dock="Right" Name="Search" Style="{StaticResource Primary}" Width="108" Height="36" Content="查询媒体"/>
+        <StackPanel Name="CountBox" DockPanel.Dock="Right" Orientation="Horizontal" Margin="8,0,13,0">
+         <TextBlock Text="最多" Margin="0,0,7,0"/><TextBox Name="Count" MaxLength="3" Width="53" Text="30" TextAlignment="Center" ToolTip="1–100 条消息，文字也计入上限。"/>
+         <TextBlock Text="条" Margin="6,0,0,0"/>
+        </StackPanel>
+        <ComboBox Name="Period" Width="122" Margin="0,0,10,0" ToolTip="选择要获取的消息范围"/>
+        <Grid>
+         <TextBlock Name="PeriodHint" Style="{StaticResource Sub}"/>
+         <TextBox Name="Until" Tag="填写截止消息 ID" MaxLength="10" Visibility="Collapsed" ToolTip="按此编号向前取连续 N 个消息 ID，缺号不补。"/>
+         <StackPanel Name="Dates" Orientation="Horizontal" Visibility="Collapsed">
+          <DatePicker Name="FromDay" ToolTip="开始日期（含当天，按本地时间）"/>
+          <TextBlock Text="至" Margin="6,0" Style="{StaticResource Sub}"/>
+          <DatePicker Name="ToDay" ToolTip="结束日期（含当天，按本地时间）"/>
+         </StackPanel>
+        </Grid>
+       </DockPanel>
        <DockPanel Grid.Row="2">
-        <Button DockPanel.Dock="Right" Name="Search" Style="{StaticResource Primary}" Width="115" Height="38" Content="查询媒体"/>
-        <TextBlock Text="最近" Margin="0,0,8,0"/><TextBox Name="Count" MaxLength="3" Width="58" Text="30" TextAlignment="Center"/>
-        <TextBlock Text="条" Margin="7,0,22,0"/>
-        <TextBox Name="Until" Tag="截止 ID（可选）" MaxLength="10" Width="146" ToolTip="填入后按此编号向前取连续 N 个消息 ID，缺号不补。"/>
-        <CheckBox Name="WithContent" Content="读取时间和正文" Margin="19,0,0,0" ToolTip="本次临时清单将包含这批消息的时间和全文。只展示媒体说明前 160 字。"/>
+        <CheckBox Name="AutoVideo" Content="自动勾选视频" Margin="0,0,16,0" ToolTip="查询后按常用视频后缀预选，核对后再下载。"/>
+        <CheckBox Name="WithContent" Content="附带正文" Margin="0,0,16,0" ToolTip="临时清单将包含这批消息的时间和全文。只展示媒体说明前 160 字。"/>
+        <Button Name="Earlier" DockPanel.Dock="Right" Height="23" Style="{StaticResource Small}" Content="更早一页" Margin="8,0,0,0" Visibility="Collapsed" ToolTip="在原范围内再取一页，会替换当前预览。需要保留的附件请先点「加入批量」。"/>
+        <TextBlock Name="LookupHint" Style="{StaticResource Sub}" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
        </DockPanel>
       </Grid>
      </Grid>
@@ -231,7 +263,8 @@
        <CheckBox Name="BatchAlbum" Content="包含同一相册"/>
        <TextBlock Name="BatchCapacity" DockPanel.Dock="Right" Style="{StaticResource Sub}"/>
        <Button Name="BatchUndo" DockPanel.Dock="Right" Content="撤销移除" Style="{StaticResource Small}" Margin="0,0,12,0" Height="25" Visibility="Collapsed" ToolTip="恢复上一次移除的项目。添加新项目或提交下载前有效。"/>
-       <TextBlock Style="{StaticResource Sub}" Margin="16,0,12,0" Text="也可以在另外三个来源页勾选后加入。"/>
+       <Button Name="BatchFetch" Content="从聊天获取" Style="{StaticResource Small}" Height="26" Margin="15,0,9,0" ToolTip="按最近条数或日期查询指定聊天中的附件"/>
+       <TextBlock Style="{StaticResource Sub}" Text="按日期或最近条数查找视频"/>
       </DockPanel>
      </Grid>
     </Border>

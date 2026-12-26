@@ -120,7 +120,7 @@ function ConvertFrom-TgLink([string]$Value, [switch]$PeerOnly) {
         }
         return $peer
     }
-    if (!$post) { throw '这是聊天或启动链接。请切换到「机器人与私聊」，按用户名列出媒体。' }
+    if (!$post) { throw '这是聊天或启动链接。请切换到「聊天与机器人」，按用户名列出媒体。' }
     $post=Get-TgId $post
     if ($q.ContainsKey('thread')) {
         $root=Get-TgId $q.thread
@@ -228,8 +228,35 @@ function Get-TgBatchPackets([array]$Items) {
     $packets
 }
 
+function Get-TgDateWindow([string]$Period,$FromDay,$ToDay,[datetime]$ReferenceDay=[datetime]::Today) {
+    $last=$ReferenceDay.Date
+    switch ($Period) {
+        'today' { $first=$last }
+        'yesterday' { $last=$last.AddDays(-1); $first=$last }
+        '3d' { $first=$last.AddDays(-2) }
+        '7d' { $first=$last.AddDays(-6) }
+        '30d' { $first=$last.AddDays(-29) }
+        'custom' {
+            if ($FromDay -isnot [datetime] -or $ToDay -isnot [datetime]) { throw '请选择开始和结束日期。' }
+            $first=$FromDay.Date
+            $last=$ToDay.Date
+        }
+        default { throw '请选择有效的日期范围。' }
+    }
+    if ($last -lt $first) { throw '结束日期不能早于开始日期。' }
+    if ($last -gt $ReferenceDay.Date) { throw '结束日期不能晚于今天。' }
+    # Convert each local midnight separately, including across DST transitions.
+    $start=[DateTimeOffset]::new($first).ToUnixTimeSeconds()
+    $end=[DateTimeOffset]::new($last.AddDays(1)).ToUnixTimeSeconds()-1
+    if ($start -lt 1 -or $end -ge [int]::MaxValue) { throw '日期超出 Telegram 支持的时间范围。' }
+    $label=$first.ToString('yyyy-MM-dd')
+    if ($first -ne $last) { $label+=' 至 '+$last.ToString('yyyy-MM-dd') }
+    [pscustomobject]@{Start=$start;End=$end;Label=$label}
+}
+
 function New-TgQuery {
-    param([string]$Mode,[string]$Value,[int]$Count=30,[string]$Until='',[bool]$Content=$false)
+    param([string]$Mode,[string]$Value,[int]$Count=30,[string]$Until='',[bool]$Content=$false,
+        [string]$Period='last',$FromDay=$null,$ToDay=$null,[switch]$Bounded)
     if ($Count -lt 1 -or $Count -gt $TgMaxCount) {throw "一次只能请求 1 至 $TgMaxCount 条消息。"}
     $a=@('chat','export','--all')
     $peer=''
@@ -261,17 +288,34 @@ function New-TgQuery {
         }
         default {throw '未知查询模式。'}
     }
-    $lo=0; $hi=0
-    if ($Until.Trim()) {
+    $lo=0; $hi=0; $window=$null
+    if ($Period -ne 'last') {
+        if ($Until.Trim()) { throw '日期查询不能同时指定截止 ID。' }
+        $window=Get-TgDateWindow $Period $FromDay $ToDay
+        $a+=@('-T','time','-i',"$($window.Start),$($window.End)")
+        $target+=" · $($window.Label)"
+    } elseif ($Until.Trim()) {
         $hi=Get-TgId $Until.Trim()
         $lo=[math]::Max(1,($hi-$Count+1))
         $a+=@('-T','id','-i',"$lo,$hi")
     } else {
-        # Count ordinary messages before filtering out text. Never use unbounded time export.
+        # Count ordinary messages before filtering out text.
         $a+=@('-T','last','-i',"$Count")
     }
+    # Time exports must never fall through to an unbounded stock tdl command.
+    $limited=$Bounded.IsPresent -or $null -ne $window
+    if ($limited) { $a+=@('--scan-limit',"$Count",'--with-date') }
     if ($Content) { $a+='--with-content' }
-    [pscustomobject]@{Args=$a; Count=$Count; Label=$target; Lo=$lo; Hi=$hi; Content=$Content; Peer=$peer; Mode=$Mode}
+    [pscustomobject]@{Args=$a; Count=$Count; Label=$target; Lo=$lo; Hi=$hi; Content=$Content; Peer=$peer; Mode=$Mode; Window=$window; Bounded=$limited; Before=0; ExpectedPeer=0; Page=1}
+}
+
+function New-TgEarlierQuery($Preview) {
+    if (!$Preview.Query.Bounded -or $Preview.Query.Hi -or $Preview.Oldest -le 1) { throw '没有可用的上一页。' }
+    $q=$Preview.Query.PSObject.Copy()
+    $q.Before=Get-TgId $Preview.Oldest
+    $q.ExpectedPeer=$Preview.PeerId
+    $q.Page++
+    return $q
 }
 
 function Read-TgPreview($Query,[string]$Path) {
@@ -282,15 +326,24 @@ function Read-TgPreview($Query,[string]$Path) {
         throw '清单格式或返回数量不符合请求，已停止。'
     }
     if ($Query.Mode -eq 'peer' -and $Query.Peer -match '^[0-9]+$' -and "$($obj.id)" -ne $Query.Peer) { throw '返回的聊天 ID 与请求不一致。' }
+    if ($Query.ExpectedPeer -and [long]$obj.id -ne $Query.ExpectedPeer) { throw '聊天已变更，已停止翻页。' }
     $seen=@{}
+    $oldest=0
     $media=@(foreach ($m in $obj.messages) {
         $id=Get-TgId $m.id
+        if ($Query.Before -and $id -ge $Query.Before) { throw '未收到更早的消息，已停止翻页。' }
+        if (!$oldest -or $id -lt $oldest) { $oldest=$id }
         if ($Query.Hi -and ($id -lt $Query.Lo -or $id -gt $Query.Hi)) { throw '收到范围之外的消息，已停止。' }
+        if ($Query.Window -and ("$($m.date)" -notmatch '^[0-9]{1,10}$' -or [long]$m.date -lt $Query.Window.Start -or [long]$m.date -gt $Query.Window.End)) {
+            throw '消息时间缺失或超出所选日期，已停止。'
+        }
         if ($m.type -ne 'message' -or !$m.file -or $seen.ContainsKey($id)) { continue }
         $seen[$id]=$true
         $date=''; $note=''
+        if (($Query.Content -or $Query.Bounded) -and $m.date) {
+            $date=[DateTimeOffset]::FromUnixTimeSeconds([long]$m.date).LocalDateTime.ToString('yyyy-MM-dd HH:mm')
+        }
         if ($Query.Content) {
-            if ($m.date) { $date=[DateTimeOffset]::FromUnixTimeSeconds([long]$m.date).LocalDateTime.ToString('yyyy-MM-dd HH:mm') }
             $note=([string]$m.text -replace '\s+',' ').Trim()
             if ($note.Length -gt 160) { $note=$note.Substring(0,160)+'…' }
         }
@@ -299,7 +352,7 @@ function Read-TgPreview($Query,[string]$Path) {
     # A comment's actual download peer may be a linked discussion group.
     # Keep it under the original channel, but keep the actual ID for tdl.
     $key=Get-TgSourceKey $Query.Peer $Query.Mode
-    [pscustomobject]@{PeerId=[long]$obj.id; Total=$obj.messages.Count; Media=$media; Label=$Query.Label; SourceKey=$key}
+    [pscustomobject]@{PeerId=[long]$obj.id; Total=$obj.messages.Count; Media=$media; Label=$Query.Label; SourceKey=$key; Query=$Query; Oldest=$oldest}
 }
 
 function Write-TgSelection($Preview,[int[]]$Ids,[string]$Path) {

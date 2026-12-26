@@ -38,6 +38,9 @@ type ExportOptions struct {
 	Filter      string
 	OnlyMedia   bool
 	WithContent bool
+	WithDate    bool
+	ScanLimit   int
+	BeforeID    int
 	Raw         bool
 	All         bool
 }
@@ -193,8 +196,10 @@ loop:
 			Type: "message",
 			File: fileName,
 		}
-		if opts.WithContent {
+		if opts.WithContent || opts.WithDate {
 			t.Date = m.Date
+		}
+		if opts.WithContent {
 			t.Text = m.Message
 		}
 		if opts.Raw {
@@ -233,11 +238,33 @@ func exportHistory(ctx context.Context, q messages.Query, opts ExportOptions) it
 
 	return func(yield func(tg.NotEmptyMessage, error) bool) {
 		cursor := req
+		if opts.BeforeID != 0 {
+			if opts.ScanLimit <= 0 || opts.BeforeID < 1 || opts.BeforeID > math.MaxInt32 || opts.Type == ExportTypeId {
+				yield(nil, fmt.Errorf("before-id requires a bounded time or last query and a positive message ID"))
+				return
+			}
+			// Seek before the previous page, preserving messages with equal timestamps.
+			// Export still enforces both date bounds on the returned messages.
+			cursor.OffsetDate = 0
+			cursor.OffsetID = opts.BeforeID
+		}
+		if opts.ScanLimit < 0 || opts.ScanLimit > 100 {
+			yield(nil, fmt.Errorf("scan limit must be between 1 and 100"))
+			return
+		}
+		if opts.ScanLimit > 0 {
+			cursor.Limit = opts.ScanLimit
+		}
 		for {
 			batch, err := fetchHistoryPage(ctx, q, cursor)
 			if err != nil {
 				yield(nil, err)
 				return
+			}
+			// Count raw entries (including service messages) before any filtering.
+			// Never fetch another page for a bounded preview, even for a short page.
+			if opts.ScanLimit > 0 && len(batch) > opts.ScanLimit {
+				batch = batch[:opts.ScanLimit]
 			}
 			// A short batch can still have more history behind it.
 			if len(batch) == 0 {
@@ -249,9 +276,15 @@ func exportHistory(ctx context.Context, q messages.Query, opts ExportOptions) it
 				return
 			}
 			for _, item := range batch {
+				if opts.BeforeID > 0 && item.GetID() >= opts.BeforeID {
+					continue
+				}
 				if msg, ok := item.AsNotEmpty(); ok && !yield(msg, nil) {
 					return
 				}
+			}
+			if opts.ScanLimit > 0 {
+				return
 			}
 			// Use the date only to seek, then page by ID so messages with
 			// the same timestamp as the cursor aren't excluded.
