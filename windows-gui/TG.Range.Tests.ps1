@@ -38,7 +38,7 @@ try {
     Set-Page Links
     Set-Page Batch
     Click-Range $ui.BatchFetch
-    Check-Range ($state.Page -eq 'Peer' -and $ui.AutoVideo.IsChecked -and !$requests) 'local navigation'
+    Check-Range ($state.Page -eq 'Peer' -and $ui.AutoPick.SelectedIndex -eq 1 -and !$requests) 'local navigation'
     # This inert file stands in for the existence check. The dispatcher above only captures jobs.
     $queryPath=Join-Path $PSScriptRoot 'TG.ps1'
     $ui.Target.Text='@DemoBot'

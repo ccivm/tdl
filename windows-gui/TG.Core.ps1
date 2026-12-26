@@ -1,5 +1,7 @@
 ﻿# Compatible with Windows PowerShell 5.1. No filesystem or network activity on import.
 $TgMaxCount = 100
+$TgCommentPages = 3
+$TgImagePattern = '\.(jpg|jpeg|jpe|jfif|png|bmp|gif|webp|tif|tiff|heic|heif|avif|jxl)$'
 $TgMaxLinks = 30
 $TgBatchLimit = 300
 $TgBatchChunk = 20
@@ -261,6 +263,7 @@ function New-TgQuery {
     $a=@('chat','export','--all')
     $peer=''
     $target=''
+    $before=0; $post=0
     switch ($Mode) {
         'saved' { $target='收藏夹' }
         'peer' {
@@ -268,16 +271,22 @@ function New-TgQuery {
             $target=$peer
             $a+=@('-c',$peer)
         }
-        {$_ -in 'replies','comment','topic'} {
+        {$_ -in 'anchor','post','replies','comment','topic'} {
             $item=ConvertFrom-TgLink $Value
             $peer=$item.Peer
+            $post=$item.Post
             $a+=@('-c',$peer)
+            if ($Mode -in 'anchor','post' -and ($Period -ne 'last' -or $Until.Trim())) { throw '按链接获取时不能再指定时间或截止 ID。' }
             if ($Mode -eq 'comment') {
                 if (!$item.Comment) { throw '请提供带 ?comment=编号 的链接。' }
                 $Count=1
                 $Until=[string]$item.Comment
             }
-            if ($Mode -eq 'topic' -or ($item.Topic -and !$item.Comment)) {
+            if ($Mode -eq 'anchor') {
+                # Seek by exclusive ID, counting messages rather than consecutive IDs.
+                if ($post -lt [int]::MaxValue) { $before=$post+1 }
+                $target="$peer · 从消息 $post 向前"
+            } elseif ($Mode -eq 'topic' -or ($Mode -eq 'replies' -and $item.Topic -and !$item.Comment)) {
                 $root=if ($item.Topic) { $item.Topic } else { $item.Post }
                 $a+=@('--topic',"$root")
                 $target="$peer · 话题 $root"
@@ -303,15 +312,17 @@ function New-TgQuery {
         $a+=@('-T','last','-i',"$Count")
     }
     # Time exports must never fall through to an unbounded stock tdl command.
-    $limited=$Bounded.IsPresent -or $null -ne $window
+    $limited=$Bounded.IsPresent -or $null -ne $window -or $Mode -in 'anchor','post'
     if ($limited) { $a+=@('--scan-limit',"$Count",'--with-date') }
     if ($Content) { $a+='--with-content' }
-    [pscustomobject]@{Args=$a; Count=$Count; Label=$target; Lo=$lo; Hi=$hi; Content=$Content; Peer=$peer; Mode=$Mode; Window=$window; Bounded=$limited; Before=0; ExpectedPeer=0; Page=1}
+    [pscustomobject]@{Args=$a; Count=$Count; Label=$target; Lo=$lo; Hi=$hi; Content=$Content; Peer=$peer; Mode=$Mode; Window=$window; Bounded=$limited; Before=$before; ExpectedPeer=0; Page=1; Post=$post; BatchPage=1}
 }
 
-function New-TgEarlierQuery($Preview) {
+function New-TgEarlierQuery($Preview,[switch]$ContinueBatch) {
     if (!$Preview.Query.Bounded -or $Preview.Query.Hi -or $Preview.Oldest -le 1) { throw '没有可用的上一页。' }
     $q=$Preview.Query.PSObject.Copy()
+    if ($ContinueBatch -and ($q.Mode -ne 'post' -or $q.BatchPage -ge $TgCommentPages)) { throw '本次评论查询已达到上限。' }
+    $q.BatchPage=if ($ContinueBatch) { $q.BatchPage+1 } else { 1 }
     $q.Before=Get-TgId $Preview.Oldest
     $q.ExpectedPeer=$Preview.PeerId
     $q.Page++
@@ -325,9 +336,10 @@ function Read-TgPreview($Query,[string]$Path) {
     if ("$($obj.id)" -notmatch '^[1-9][0-9]{0,15}$' -or $obj.messages -isnot [array] -or $obj.messages.Count -gt $Query.Count) {
         throw '清单格式或返回数量不符合请求，已停止。'
     }
-    if ($Query.Mode -eq 'peer' -and $Query.Peer -match '^[0-9]+$' -and "$($obj.id)" -ne $Query.Peer) { throw '返回的聊天 ID 与请求不一致。' }
+    if ($Query.Mode -in 'peer','anchor' -and $Query.Peer -match '^[0-9]+$' -and "$($obj.id)" -ne $Query.Peer) { throw '返回的聊天 ID 与请求不一致。' }
     if ($Query.ExpectedPeer -and [long]$obj.id -ne $Query.ExpectedPeer) { throw '聊天已变更，已停止翻页。' }
     $seen=@{}
+    $comments=[Collections.Generic.List[object]]::new()
     $oldest=0
     $media=@(foreach ($m in $obj.messages) {
         $id=Get-TgId $m.id
@@ -337,22 +349,70 @@ function Read-TgPreview($Query,[string]$Path) {
         if ($Query.Window -and ("$($m.date)" -notmatch '^[0-9]{1,10}$' -or [long]$m.date -lt $Query.Window.Start -or [long]$m.date -gt $Query.Window.End)) {
             throw '消息时间缺失或超出所选日期，已停止。'
         }
-        if ($m.type -ne 'message' -or !$m.file -or $seen.ContainsKey($id)) { continue }
+        if ($m.type -ne 'message' -or $seen.ContainsKey($id)) { continue }
         $seen[$id]=$true
         $date=''; $note=''
         if (($Query.Content -or $Query.Bounded) -and $m.date) {
             $date=[DateTimeOffset]::FromUnixTimeSeconds([long]$m.date).LocalDateTime.ToString('yyyy-MM-dd HH:mm')
         }
         if ($Query.Content) {
+            if ($Query.Mode -in 'post','replies') {
+                $comments.Add([pscustomobject]@{Id=$id;Date=$date;Text=[string]$m.text;File=[string]$m.file})
+            }
             $note=([string]$m.text -replace '\s+',' ').Trim()
             if ($note.Length -gt 160) { $note=$note.Substring(0,160)+'…' }
         }
-        [pscustomobject]@{Id=$id;Name=[string]$m.file;Date=$date;Note=$note}
+        if ($m.file) { [pscustomobject]@{Id=$id;Name=[string]$m.file;Date=$date;Note=$note} }
     })
     # A comment's actual download peer may be a linked discussion group.
     # Keep it under the original channel, but keep the actual ID for tdl.
     $key=Get-TgSourceKey $Query.Peer $Query.Mode
-    [pscustomobject]@{PeerId=[long]$obj.id; Total=$obj.messages.Count; Media=$media; Label=$Query.Label; SourceKey=$key; Query=$Query; Oldest=$oldest}
+    [pscustomobject]@{PeerId=[long]$obj.id; Total=$obj.messages.Count; Media=$media; Label=$Query.Label; SourceKey=$key; Query=$Query; Oldest=$oldest; Comments=$comments.ToArray()}
+}
+
+function Join-TgCommentPage($Previous,$Page) {
+    $q=$Page.Query
+    if ($q.Mode -ne 'post' -or $Previous.Query.Mode -ne 'post' -or $q.Post -ne $Previous.Query.Post -or
+        $Page.SourceKey -ne $Previous.SourceKey -or $Page.PeerId -ne $Previous.PeerId -or
+        $q.Before -ne $Previous.Oldest -or $q.BatchPage -ne ($Previous.Query.BatchPage+1) -or
+        $q.BatchPage -gt $TgCommentPages -or ($Previous.Total+$Page.Total) -gt ($TgCommentPages*$TgMaxCount)) {
+        throw '评论来源、页码或数量不一致，已停止收集。'
+    }
+    $Page.Media=@($Previous.Media)+@($Page.Media)
+    $Page.Comments=@($Previous.Comments)+@($Page.Comments)
+    $Page.Total+=$Previous.Total
+    $Page
+}
+
+function Get-TgCommentContinuation($Query,$Preview,[double]$Elapsed,[bool]$Flood) {
+    if ($Query.Mode -ne 'post' -or !$Query.Bounded -or $Flood -or $Elapsed -ge $TgQuerySeconds -or
+        $Query.BatchPage -ge $TgCommentPages -or $Preview.Oldest -le 1 -or
+        $Preview.Query.Page -ne $Query.Page) { return }
+    New-TgEarlierQuery $Preview -ContinueBatch
+}
+
+function Format-TgComments($Preview) {
+    if (!$Preview.Comments.Count) { throw '当前没有可导出的评论。' }
+    $lines=foreach ($m in ($Preview.Comments | Sort-Object Id)) {
+        "[$($m.Date)]  #$($m.Id)"
+        if ($m.Text) { $m.Text }
+        if ($m.File) { "附件  $($m.File)" }
+        ''
+    }
+    (@("$($Preview.Label)  ·  $($Preview.Comments.Count) 条评论",'')+$lines) -join [Environment]::NewLine
+}
+
+function Save-TgComments($Preview,[string]$Directory) {
+    $text=Format-TgComments $Preview
+    $name='评论_'+$Preview.Query.Post+'_'+(Get-Date -Format 'yyyyMMdd_HHmmss_fff')+'.txt'
+    $path=[IO.Path]::Combine($Directory,$name)
+    [void][IO.Directory]::CreateDirectory($Directory)
+    $file=[IO.File]::Open($path,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write)
+    try {
+        $writer=[IO.StreamWriter]::new($file,[Text.UTF8Encoding]::new($true))
+        try { $writer.Write($text) } finally { $writer.Dispose() }
+    } finally { $file.Dispose() }
+    return $name
 }
 
 function Write-TgSelection($Preview,[int[]]$Ids,[string]$Path) {

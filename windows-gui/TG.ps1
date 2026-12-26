@@ -26,6 +26,8 @@ $queryPath=Join-Path $PSScriptRoot 'TG.Query.exe'
 $periods=[ordered]@{last='最近 N 条';today='今天';yesterday='昨天';'3d'='近 3 天';'7d'='近 7 天';'30d'='近 30 天';custom='指定日期';id='截至消息 ID'}
 foreach ($label in $periods.Values) { [void]$ui.Period.Items.Add($label) }
 $ui.Period.SelectedIndex=0
+foreach ($choice in '手动勾选','自动勾选视频','自动勾选图片','勾选全部附件') { [void]$ui.AutoPick.Items.Add($choice) }
+$ui.AutoPick.SelectedIndex=0
 foreach ($picker in $ui.FromDay,$ui.ToDay) {
     $picker.DisplayDateEnd=[datetime]::Today
     $picker.SelectedDate=[datetime]::Today
@@ -155,7 +157,7 @@ function Update-Actions {
     foreach ($n in 'NavLinks','NavPeer','NavThread','NavSettings','NavBatch') {
         $ui[$n].IsEnabled=$idle -or ($n -eq ('Nav'+$state.Source))
     }
-    foreach ($n in 'SelectAll','SelectNone','Invert','Video') { $ui[$n].IsEnabled=$idle -and ($visible -gt 0) }
+    foreach ($n in 'SelectAll','SelectNone','Invert','Video','Images') { $ui[$n].IsEnabled=$idle -and ($visible -gt 0) }
     $ui.Filter.IsEnabled=($state.Rows.Count -gt 0)
     $ui.Retry.IsEnabled=$idle -and (@($state.History | Where-Object { $_.Status -eq '失败' }).Count -gt 0)
     $ui.ClearJobs.IsEnabled=$idle -and $state.History.Count -gt 0
@@ -170,6 +172,11 @@ function Update-Actions {
     Set-Visible $ui.GoBack ($idle -and !$work -and !$batch)
     Set-Visible $ui.Empty ($visible -eq 0)
     Set-Visible $ui.Video ($state.Source -ne 'Links')
+    Set-Visible $ui.Images ($state.Source -ne 'Links')
+    $single=$state.Source -eq 'Links' -and $state.Rows.Count -eq 1 -and $visible -eq 1
+    Set-Visible $ui.LinkTools $single
+    Set-Visible $ui.LinkHelp (!$single)
+    Set-Visible $ui.LinkCount (!$single)
     if ($idle -and $work -and $state.Rows.Count -and !$state.Outcome) {
         $info=if ($hidden) { "已隐藏 $hidden 个勾选项，本次仅下载当前筛选中勾选的项目。" }
               elseif ($state.Preview) { "保存到 downloads\$(Get-TgFolderName $state.Preview.SourceKey $state.Names)" }
@@ -192,6 +199,7 @@ function Update-Filter {
 function Reset-List {
     $state.Preview=$null
     Set-Visible $ui.Earlier $false
+    Set-Visible $ui.ReadComments $false
     $state.Outcome=$false
     $state.Rows=@()
     $ui.Rows.Children.Clear()
@@ -203,19 +211,29 @@ function Reset-Lookup {
     Reset-List
     $one=$state.Source -eq 'Thread' -and $ui.Mode.SelectedIndex -eq 1
     $saved=$state.Source -eq 'Peer' -and $ui.Mode.SelectedIndex -eq 1
+    $anchor=$state.Source -eq 'Peer' -and $ui.Mode.SelectedIndex -eq 2
+    $post=$state.Source -eq 'Thread' -and $ui.Mode.SelectedIndex -eq 3
+    $fixed=$one -or $post -or $anchor
+    if ($state.Source -eq 'Peer') {
+        $ui.Target.Tag=if ($anchor) { '粘贴起点消息链接' } else { '群组、频道或机器人的 @用户名，或聊天数字 ID' }
+    }
     $ui.Target.IsEnabled=$ui.Paste.IsEnabled=!$saved
     $period=@($periods.Keys)[$ui.Period.SelectedIndex]
-    Set-Visible $ui.Period (!$one)
-    Set-Visible $ui.CountBox (!$one)
-    Set-Visible $ui.Until (!$one -and $period -eq 'id')
-    Set-Visible $ui.Dates (!$one -and $period -eq 'custom')
-    Set-Visible $ui.PeriodHint ($one -or $period -notin 'id','custom')
+    Set-Visible $ui.Period (!$fixed)
+    Set-Visible $ui.CountBox (!$one -and !$post)
+    Set-Visible $ui.Until (!$fixed -and $period -eq 'id')
+    Set-Visible $ui.Dates (!$fixed -and $period -eq 'custom')
+    Set-Visible $ui.PeriodHint ($fixed -or $period -notin 'id','custom')
     $ui.PeriodHint.Text=if ($one) { '仅查询链接指定的那一条评论' }
+        elseif ($post) { '只查本帖评论 · 最多 3 页，每页 100 条 · 30 秒超时' }
+        elseif ($anchor) { '从链接指向的消息向前取，包含这条消息' }
         elseif ($period -eq 'last') { '从最新一条消息向前查找' }
         elseif ($period -notin 'id','custom') { (Get-TgDateWindow $period).Label+'  ·  本地时间' }
     $ui.EmptyTitle.Text='查询后在这里选择附件'
     $ui.EmptyHint.Text='仅查询指定的聊天，不会遍历群组或自动刷新'
     $ui.LookupHint.Text=if ($one) { '只取指定评论，不查询其他回复。' }
+        elseif ($post) { '勾选「附带正文」可查看和保存文字评论。' }
+        elseif ($anchor) { '按消息条数查询，缺号不占名额。' }
         elseif ($period -eq 'id') { '从该 ID 向前取连续编号，缺号不补。' }
         elseif ($period -eq 'last') { '文字也计入上限，不会自动翻页找满视频。' }
         else { '包含起止当天，从结束日期倒序取一页，最多 100 条。' }
@@ -258,32 +276,69 @@ function Update-Links {
     }
     Update-Actions
 }
+function Start-LinkLookup([string]$Action) {
+    if ($state.Busy -or $state.Page -ne 'Links' -or $state.Rows.Count -ne 1) { return }
+    try {
+        if (![IO.File]::Exists($queryPath)) { throw '按链接查询需要 TG.Query.exe，请先运行 Build-Query.ps1。' }
+        $item=ConvertFrom-TgLink $state.Rows[0].Data.Url
+        $comments=$Action -eq 'PostComments'
+        $anchor=$Action -eq 'AnchorImages'
+        if ($comments) { Set-Page Thread } else { Set-Page Peer }
+        $ui.Mode.SelectedIndex=if ($comments) { 3 } elseif ($anchor) { 2 } else { 0 }
+        $ui.Target.Text=if ($comments -or $anchor) { $item.Link } else { $item.Peer }
+        $ui['Count'].Text=[string]$TgMaxCount
+        $ui.WithContent.IsChecked=$comments
+        $ui.AutoPick.SelectedIndex=if ($comments) { 3 } else { 2 }
+        Start-Preview
+    } catch { Show-Failure $_.Exception.Message }
+}
 function Show-Preview($Query) {
     $p=Read-TgPreview $Query $state.Temp
-    if ($Query.Before -and !$p.Total) {
+    $post=$Query.Mode -eq 'post'
+    if ($Query.Page -gt 1 -and !$p.Total) {
         Set-Visible $ui.Earlier $false
-        $ui.LookupHint.Text='本次没有取到更早的消息，保留上一页。'
+        $ui.LookupHint.Text=if ($post) { "已收集 $($state.Preview.Total) 条评论，未返回更早内容。" } else { '本次没有取到更早的消息，保留上一页。' }
         return
     }
-    if ($Query.Before) { Reset-List }
+    $newMedia=$p.Media
+    if ($post -and $Query.BatchPage -gt 1) {
+        $p=Join-TgCommentPage $state.Preview $p
+    } elseif ($Query.Page -gt 1) { Reset-List }
     $state.Preview=$p
-    foreach ($m in $p.Media) {
+    foreach ($m in $newMedia) {
         $note=(@("ID $($m.Id)",$m.Date,$m.Note) | Where-Object { $_ }) -join '   ·   '
-        $check=$ui.AutoVideo.IsChecked -and $m.Name -match $TgVideoPattern
+        $check=switch ($ui.AutoPick.SelectedIndex) {
+            1 { $m.Name -match $TgVideoPattern }
+            2 { $m.Name -match $TgImagePattern }
+            3 { $true }
+            default { $false }
+        }
         $state.Rows+=New-DisplayRow $m $m.Name $note $p.SourceKey $check
     }
     $ui.ListTitle.Text="附件清单"
     $canPage=$Query.Bounded -and !$Query.Hi -and $p.Oldest -gt 1
     Set-Visible $ui.Earlier $canPage
+    $ui.Earlier.Content=if ($post) { '更早一批' } else { '更早一页' }
+    $ui.Earlier.ToolTip=if ($post) { '再取最多 300 条，会替换当前批次。请先导出正文并下载或加入批量。' } else { '再取一页，会替换当前预览。请先把需要的附件加入批量。' }
+    Set-Visible $ui.ReadComments ($p.Comments.Count -gt 0)
     $tail=if ($canPage -and $p.Total -ge $Query.Count) { '已达上限，可能还有更早消息' }
           elseif ($canPage) { '翻页前请先加入批量' }
           else { '可按文件名或消息 ID 筛选' }
     $ui.LookupHint.Text="第 $($Query.Page) 页 · $($p.Total) 条消息 · $($p.Media.Count) 个附件 · $tail"
+    if ($post) {
+        $ui.LookupHint.Text="$($p.Total) 条评论 · $($p.Media.Count) 个附件"
+        if ($canPage -and $Query.BatchPage -ge $TgCommentPages) { $ui.LookupHint.Text+=' · 可能还有更早内容' }
+    }
     Add-LogLine "$($p.Label) · 返回 $($p.Total) 条消息，$($p.Media.Count) 个附件"
     if (!$p.Media.Count) {
         $ui.EmptyTitle.Text='本次范围内没有可识别的附件'
         $ui.EmptyHint.Text='请检查聊天或消息范围，不会自动向前查询'
         Set-Notice '没有找到附件' '网页播放器和菜单按钮可能没有实际视频附件。'
+        if ($p.Comments.Count) {
+            $ui.EmptyTitle.Text="收集到 $($p.Comments.Count) 条评论，暂无可下载附件"
+            $ui.EmptyHint.Text='点击「查看评论」阅读或保存正文。'
+            Set-Notice '评论已就绪' '正文可以另存为 TXT。'
+        }
     }
 }
 # These are the Markdown constructs used in the bundled guide. Content is
@@ -448,13 +503,13 @@ function Set-Page([string]$Page) {
             $ui.ColTitle.Text=if ($Page -eq 'Links') { '消息 / 范围' } else { '文件名 / 消息信息' }
             if ($Page -ne 'Links') {
                 $ui.Mode.Items.Clear()
-                $modes=if ($Page -eq 'Peer') { '指定聊天'; '我的收藏夹' } else { '评论或话题内的回复'; '仅链接中的这条评论'; '将链接作为话题入口' }
+                $modes=if ($Page -eq 'Peer') { '指定聊天'; '我的收藏夹'; '从链接这条消息向前' } else { '评论或话题内的回复'; '仅链接中的这条评论'; '将链接作为话题入口'; '收集本帖评论' }
                 foreach ($label in $modes) { [void]$ui.Mode.Items.Add($label) }
                 $ui.Target.Tag=if ($Page -eq 'Peer') { '群组、频道或机器人的 @用户名，或聊天数字 ID' } else { '粘贴帖子、评论或话题链接' }
                 $ui.Target.Text=[string]$state.Drafts[$Page].Text
                 $ui.Mode.SelectedIndex=[int]$state.Drafts[$Page].Mode
                 $ui.WithContent.IsChecked=$false
-                $ui.AutoVideo.IsChecked=$false
+                $ui.AutoPick.SelectedIndex=0
                 $ui.Period.SelectedIndex=0
                 $ui.Until.Clear()
                 $ui['Count'].Text=[string]$state.Options.Count
@@ -772,7 +827,7 @@ function Start-Next {
     $info=[Diagnostics.ProcessStartInfo]::new()
     $info.WorkingDirectory=$PSScriptRoot
     if ($job.Query.Bounded) {
-        if (![IO.File]::Exists($queryPath)) { throw '日期查询需要 TG.Query.exe，请先运行 Build-Query.ps1。' }
+        if (![IO.File]::Exists($queryPath)) { throw '此查询需要 TG.Query.exe，请先运行 Build-Query.ps1。' }
         $info.FileName=$queryPath
     } else { $info.FileName=Join-Path $PSScriptRoot 'tdl.exe' }
     $info.Arguments=($params | ForEach-Object {
@@ -818,10 +873,10 @@ function Start-Preview([switch]$Earlier) {
             return
         }
         Reset-Lookup
-        $mode=if ($state.Source -eq 'Peer') { @('peer','saved')[$ui.Mode.SelectedIndex] }
-              else { @('replies','comment','topic')[$ui.Mode.SelectedIndex] }
-        $amount=if ($mode -eq 'comment') { 1 } else { Get-OptionNumber $ui['Count'].Text $TgMaxCount '查询条数' }
-        $period=if ($mode -eq 'comment') { 'last' } else { @($periods.Keys)[$ui.Period.SelectedIndex] }
+        $mode=if ($state.Source -eq 'Peer') { @('peer','saved','anchor')[$ui.Mode.SelectedIndex] }
+              else { @('replies','comment','topic','post')[$ui.Mode.SelectedIndex] }
+        $amount=if ($mode -eq 'comment') { 1 } elseif ($mode -eq 'post') { $TgMaxCount } else { Get-OptionNumber $ui['Count'].Text $TgMaxCount '查询条数' }
+        $period=if ($mode -in 'comment','anchor','post') { 'last' } else { @($periods.Keys)[$ui.Period.SelectedIndex] }
         $until=''
         if ($period -eq 'id') {
             $until=$ui.Until.Text.Trim()
@@ -830,7 +885,8 @@ function Start-Preview([switch]$Earlier) {
         }
         $bounded=[IO.File]::Exists($queryPath)
         $q=New-TgQuery $mode $ui.Target.Text $amount $until $ui.WithContent.IsChecked -Period $period -FromDay $ui.FromDay.SelectedDate -ToDay $ui.ToDay.SelectedDate -Bounded:$bounded
-        $state.Queue.Enqueue(@{Query=$q;Label="$($q.Label) · 最多 $($q.Count) 条"})
+        $title=if ($mode -eq 'post') { "$($q.Label) · 第 1 / $TgCommentPages 页" } else { "$($q.Label) · 最多 $($q.Count) 条" }
+        $state.Queue.Enqueue(@{Query=$q;Label=$title})
         Start-Batch
     } catch { Stop-Current $_.Exception.Message -ErrorStop }
 }
@@ -841,6 +897,11 @@ function Start-Download {
         if (!$selected.Count) { return }
         if ($state.Source -eq 'Links') {
             foreach ($r in $selected) { Add-DownloadJob @($r) }
+        } elseif ($state.Preview.Query.Mode -eq 'post' -or $selected.Count -gt $TgMaxCount) {
+            for ($i=0;$i -lt $selected.Count;$i+=$TgBatchChunk) {
+                $end=[Math]::Min($selected.Count,$i+$TgBatchChunk)-1
+                Add-DownloadJob $selected[$i..$end]
+            }
         } else { Add-DownloadJob $selected }
         Start-Batch
     } catch { Stop-Current $_.Exception.Message -ErrorStop }
@@ -876,7 +937,7 @@ function Update-Task {
     $c=$state.Current
     if (!$c) { return }
     $ui.Clock.Text=$state.Timer.Elapsed.ToString('hh\:mm\:ss')
-    if ($c.Job.Query -and $c.Clock.Elapsed.TotalSeconds -ge $TgQuerySeconds -and !$c.Process.HasExited) {
+    if ($c.Job.Query -and $state.Timer.Elapsed.TotalSeconds -ge $TgQuerySeconds -and !$c.Process.HasExited) {
         Stop-Current "查询已超过 $TgQuerySeconds 秒，请检查代理或稍后手动重试。"
         return
     }
@@ -888,10 +949,26 @@ function Update-Task {
     $state.Current=$null
     if ($c.Job.Query) {
         if ($code -eq 0) {
-            Show-Preview $c.Job.Query
-            if ($state.Page -in 'Queue','Help') { Set-Notice "查询结束，找到 $($state.Rows.Count) 个附件" '点击「返回下载」核对附件。' }
+            $q=$c.Job.Query
+            Show-Preview $q
+            # Only explicit single-post collection can chain history requests.
+            # An empty page leaves the previous preview intact and ends the scan.
+            $next=Get-TgCommentContinuation $q $state.Preview $state.Timer.Elapsed.TotalSeconds ([bool]$c.Flood)
+            if ($next) {
+                Clear-TempList
+                $state.Queue.Enqueue(@{Query=$next;Label="$($q.Label) · 第 $($next.BatchPage) / $TgCommentPages 页"})
+                Start-Next
+                return
+            }
+            if ($q.Mode -eq 'post' -and ($c.Flood -or $state.Timer.Elapsed.TotalSeconds -ge $TgQuerySeconds)) {
+                $state.Outcome=$true
+                Set-Notice '遇到限流或达到时间上限，已停止翻页。' '已保留取到的评论。遇到限流请按日志提示等待。' '#B33B36'
+            } elseif ($state.Page -in 'Queue','Help') { Set-Notice "查询结束，找到 $($state.Rows.Count) 个附件" '点击「返回下载」核对附件。' }
         }
-        else { Show-Failure "查询失败（$code），请检查 tdl 登录、聊天权限或代理。" }
+        else {
+            $state.Outcome=$true
+            Show-Failure "查询失败（$code），请检查 tdl 登录、聊天权限或代理。"
+        }
         Set-Idle
         return
     }
@@ -919,6 +996,7 @@ function Set-Selection([string]$Mode) {
     foreach ($r in @(Get-VisibleRows)) {
         $r.Tick.IsChecked=switch ($Mode) {
             'Video' { $r.Data.Name -match $TgVideoPattern }
+            'Images' { $r.Data.Name -match $TgImagePattern }
             'Invert' { !$r.Tick.IsChecked }
             'SelectAll' { $true }
             default { $false }
@@ -943,7 +1021,8 @@ function Request-Paste {
     } catch { Set-Notice '无法追加剪贴板内容。' $_.Exception.Message '#B33B36' }
 }
 foreach ($key in $pages.Keys) { $ui['Nav'+$key].Add_Click({param($sender,$e) Set-Page $sender.Name.Substring(3) }) }
-foreach ($n in 'SelectAll','SelectNone','Invert','Video') { $ui[$n].Add_Click({param($sender,$e) Set-Selection $sender.Name}) }
+foreach ($n in 'SelectAll','SelectNone','Invert','Video','Images') { $ui[$n].Add_Click({param($sender,$e) Set-Selection $sender.Name}) }
+foreach ($n in 'AnchorImages','RecentImages','PostComments') { $ui[$n].Add_Click({param($sender,$e) Start-LinkLookup $sender.Name}) }
 $ui.GoBack.Add_Click({ Set-Page $state.DownloadPage })
 $ui.Folders.Add_Click({ Open-FolderEditor })
 $ui.Which.Add_SelectionChanged({
@@ -968,10 +1047,34 @@ foreach ($picker in $ui.FromDay,$ui.ToDay) {
     $picker.Add_CalendarOpened({ param($sender,$e) $sender.DisplayDateEnd=[datetime]::Today })
     $picker.Add_SelectedDateChanged({ Reset-Lookup })
 }
-$ui.AutoVideo.Add_Click({
-    if ($state.Preview) {
-        if ($ui.AutoVideo.IsChecked) { Set-Selection 'Video' } else { Set-Selection 'SelectNone' }
-    }
+$ui.AutoPick.Add_SelectionChanged({
+    if (!$state.Editing -and $state.Preview) { Set-Selection @('SelectNone','Video','Images','SelectAll')[$ui.AutoPick.SelectedIndex] }
+})
+$ui.ReadComments.Add_Click({
+    try {
+        $p=$state.Preview
+        $ui.CommentsTitle.Text='评论正文  ·  从早到晚'
+        $ui.CommentsText.Text=Format-TgComments $p
+        $ui.CommentsText.ScrollToHome()
+        $ui.CommentsHint.Text="保存到 downloads\$(Get-TgFolderName $p.SourceKey $state.Names) · 包含本批全部评论"
+        $ui.SaveComments.IsEnabled=$true
+        Set-Visible $ui.CommentsDialog $true
+        [void]$ui.CommentsText.Focus()
+    } catch { Show-Failure $_.Exception.Message }
+})
+$ui.SaveComments.Add_Click({
+    try {
+        $p=$state.Preview
+        $dest=[IO.Path]::Combine($PSScriptRoot,'downloads',(Get-TgFolderName $p.SourceKey $state.Names))
+        $name=Save-TgComments $p $dest
+        $ui.CommentsHint.Text="已保存 $name"
+        $ui.SaveComments.IsEnabled=$false
+    } catch { $ui.CommentsHint.Text=$_.Exception.Message }
+})
+$ui.CloseComments.Add_Click({
+    $ui.CommentsText.Clear()
+    Set-Visible $ui.CommentsDialog $false
+    [void]$ui.ReadComments.Focus()
 })
 foreach ($n in 'Target','Count','Until') { $ui[$n].Add_TextChanged({ Reset-Lookup }) }
 $ui.WithContent.Add_Click({ Reset-Lookup })
@@ -981,7 +1084,7 @@ $ui.Go.Add_Click({ Start-Download })
 $ui.AddBatch.Add_Click({ Add-ToBatch })
 $ui.BatchFetch.Add_Click({
     Set-Page Peer
-    if (!$state.Preview) { $ui.AutoVideo.IsChecked=$true }
+    if (!$state.Preview) { $ui.AutoPick.SelectedIndex=1 }
     if ($ui.Target.IsEnabled) { [void]$ui.Target.Focus() }
 })
 $ui.BatchPaste.Add_Click({ Request-Paste })
@@ -1008,6 +1111,15 @@ $ui.ClearJobs.Add_Click({
 })
 $form.Add_PreviewKeyDown({
     param($sender,$e)
+    if ($ui.CommentsDialog.IsVisible) {
+        if ($e.Key -eq 'Escape') {
+            $ui.CommentsText.Clear()
+            Set-Visible $ui.CommentsDialog $false
+            [void]$ui.ReadComments.Focus()
+            $e.Handled=$true
+        }
+        return
+    }
     if ($ui.NameDialog.IsVisible) {
         if ($e.Key -eq 'Escape') { Set-Visible $ui.NameDialog $false; $e.Handled=$true }
         elseif ($e.Key -eq 'Return' -and !$ui.Which.IsDropDownOpen) { Save-FolderEditor; $e.Handled=$true }

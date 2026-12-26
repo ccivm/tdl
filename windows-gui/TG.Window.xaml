@@ -146,7 +146,7 @@
       <StackPanel>
        <StackPanel Orientation="Horizontal"><Ellipse Fill="#5ED5BF" Height="7" Width="7" Margin="0,0,9,0"/><TextBlock Text="仅手动查询" Foreground="#DFEAF9" FontWeight="SemiBold" FontSize="13"/></StackPanel>
        <TextBlock Text="单次 1 个聊天" Foreground="#B1C2D9" FontSize="12" Margin="0,9,0,3"/>
-       <TextBlock Text="最多 100 条 · 30 秒超时" Foreground="#B1C2D9" FontSize="12"/>
+       <TextBlock Text="100 条/页 · 30 秒超时" Foreground="#B1C2D9" FontSize="12"/>
       </StackPanel>
      </Border>
     </StackPanel>
@@ -172,7 +172,13 @@
         <Button Name="ClearLinks" Content="清空" Height="37" Margin="0,8,0,0"/>
        </StackPanel>
        <DockPanel Grid.Row="1" Grid.ColumnSpan="2" Margin="0,9,0,0"><CheckBox Content="包含同一相册" Name="Album"/>
-        <TextBlock Text="带 single 的链接仍只取该项" Margin="16,0,0,0" Style="{StaticResource Sub}"/>
+        <TextBlock Name="LinkHelp" Text="粘贴单条链接，还能查频道图片和本帖评论" Margin="16,0,0,0" Style="{StaticResource Sub}"/>
+        <StackPanel Name="LinkTools" Orientation="Horizontal" Visibility="Collapsed" Margin="16,0,0,0">
+         <TextBlock Text="频道图片" Style="{StaticResource Sub}" Margin="0,0,7,0"/>
+         <Button Name="AnchorImages" Style="{StaticResource Small}" Content="从此条往前 100 条" ToolTip="包含链接中的消息，往前取最多 100 条，自动勾选图片。"/>
+         <Button Name="RecentImages" Style="{StaticResource Small}" Content="最新 100 条" Margin="6,0,0,0" ToolTip="从该频道最新一条开始，只勾选图片。"/>
+         <Button Name="PostComments" Style="{StaticResource Small}" Content="本帖评论 · 最多 300 条" Margin="14,0,0,0" ToolTip="仅查此帖的评论，含正文和附件。最多 3 页，每页 100 条，30 秒超时。"/>
+        </StackPanel>
         <TextBlock Name="LinkCount" HorizontalAlignment="Right" Style="{StaticResource Sub}"/>
        </DockPanel>
       </Grid>
@@ -201,9 +207,10 @@
         </Grid>
        </DockPanel>
        <DockPanel Grid.Row="2">
-        <CheckBox Name="AutoVideo" Content="自动勾选视频" Margin="0,0,16,0" ToolTip="查询后按常用视频后缀预选，核对后再下载。"/>
+        <ComboBox Name="AutoPick" Width="124" Margin="0,0,12,0" ToolTip="按文件后缀预选，下载前请核对。"/>
         <CheckBox Name="WithContent" Content="附带正文" Margin="0,0,16,0" ToolTip="临时清单将包含这批消息的时间和全文。只展示媒体说明前 160 字。"/>
         <Button Name="Earlier" DockPanel.Dock="Right" Height="23" Style="{StaticResource Small}" Content="更早一页" Margin="8,0,0,0" Visibility="Collapsed" ToolTip="在原范围内再取一页，会替换当前预览。需要保留的附件请先点「加入批量」。"/>
+        <Button Name="ReadComments" DockPanel.Dock="Right" Height="23" Style="{StaticResource Small}" Content="查看评论" Margin="8,0,0,0" Visibility="Collapsed" ToolTip="查看当前收集到的评论正文，可另存为 TXT。"/>
         <TextBlock Name="LookupHint" Style="{StaticResource Sub}" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
        </DockPanel>
       </Grid>
@@ -213,7 +220,8 @@
      <Grid><Grid.RowDefinitions><RowDefinition Height="60"/><RowDefinition Height="34"/><RowDefinition/></Grid.RowDefinitions>
       <DockPanel Margin="17,0">
        <StackPanel Orientation="Horizontal" DockPanel.Dock="Right">
-        <TextBox Name="Filter" Tag="筛选当前列表" Height="32" Width="168" FontSize="13" Margin="0,0,7,0" ToolTip="按链接、文件名、消息 ID、说明或文件夹名筛选。Ctrl + F"/>
+         <TextBox Name="Filter" Tag="筛选当前列表" Height="32" Width="145" FontSize="13" Margin="0,0,7,0" ToolTip="按链接、文件名、消息 ID、说明或文件夹名筛选。Ctrl + F"/>
+         <Button Style="{StaticResource Small}" Content="选图片" Name="Images" Margin="0,0,7,0" ToolTip="按常用图片后缀勾选当前可见项。"/>
         <Button Style="{StaticResource Small}" Content="选视频" Name="Video" ToolTip="按常用视频后缀选择当前列表，可能漏掉无后缀文件。"/>
         <Button Style="{StaticResource Small}" Content="全选" Name="SelectAll" Margin="7,0"/>
         <Button Style="{StaticResource Small}" Content="反选" Name="Invert"/>
@@ -392,7 +400,21 @@
     </DockPanel>
    </Border>
   </Grid>
-  <Grid Name="NameDialog" Grid.ColumnSpan="2" Background="#67132543" Visibility="Collapsed" KeyboardNavigation.TabNavigation="Cycle">
+   <Grid Name="CommentsDialog" Grid.ColumnSpan="2" Background="#67132543" Visibility="Collapsed" KeyboardNavigation.TabNavigation="Cycle">
+    <Border Style="{StaticResource Card}" Width="740" MaxHeight="575" Margin="35" Padding="23">
+     <Grid>
+      <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+      <TextBlock Name="CommentsTitle" Style="{StaticResource Title}"/>
+      <TextBox Name="CommentsText" Grid.Row="1" Margin="0,14" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True" VerticalContentAlignment="Top" VerticalScrollBarVisibility="Auto" IsUndoEnabled="False"/>
+      <DockPanel Grid.Row="2">
+       <Button Name="CloseComments" DockPanel.Dock="Right" Content="关闭" Margin="9,0,0,0"/>
+       <Button Name="SaveComments" DockPanel.Dock="Right" Content="保存 TXT" Style="{StaticResource Primary}"/>
+       <TextBlock Name="CommentsHint" Style="{StaticResource Sub}" Margin="0,0,14,0" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
+      </DockPanel>
+     </Grid>
+    </Border>
+   </Grid>
+   <Grid Name="NameDialog" Grid.ColumnSpan="2" Background="#67132543" Visibility="Collapsed" KeyboardNavigation.TabNavigation="Cycle">
    <Border Style="{StaticResource Card}" Width="470" HorizontalAlignment="Center" VerticalAlignment="Center" Padding="25,23">
     <StackPanel>
      <TextBlock Style="{StaticResource Title}" FontSize="19" Text="文件夹命名"/>
